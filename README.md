@@ -10,8 +10,8 @@
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| macOS | `JavPaco-0.5.2.dmg` | Apple 芯片 / arm64，拖进「应用程序」即可 |
-| Windows | `JavPaco-0.5.2-Portable.exe` | x64 单文件便携版，双击运行、免安装 |
+| macOS | `JavPaco-0.5.3.dmg` | Apple 芯片 / arm64，拖进「应用程序」即可 |
+| Windows | `JavPaco-0.5.3-Portable.exe` | x64 单文件便携版，双击运行、免安装 |
 
 最新版与历史发行见 [Releases](https://github.com/ShHEdisonXu/javpaco/releases)。
 

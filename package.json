@@ -1,7 +1,7 @@
 {
   "name": "javpaco",
   "private": true,
-  "version": "1.0.0",
+  "version": "0.5.3",
   "description": "JAVPACO 迷你媒体服务（含 mdc-ng 规则引擎依赖）",
   "dependencies": {
     "jpeg-js": "^0.4.4",

@@ -74,11 +74,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - 启动流程
 
+    /// 启动动画（壳的 loadingHTML）开始播放的时刻：网页接棒时用它做「续播」，
+    /// 两段拼起来才是完整的一整段动画（见 loadHome 里的 _bsp=<毫秒>）。
+    var splashStartAt = Date()
+
+    /// 主窗口是否已经摆到屏幕上（启动时故意延后到启动页首帧就绪，见 boot()）。
+    var windowShown = false
+
     func boot() {
-        /* 先把窗口摆出来（显示「正在启动」），不然首次启动那 20~30 秒界面是一片空白 */
+        splashStartAt = Date()
         buildWindow()
-        showWindow(nil)
+        /* ⚠️ 别先 showWindow 再 loadHTMLString（2026-10-18）：WKWebView 从建好到画出第一帧要
+         * 0.5~1 秒，这段时间窗口里就是一片**白底**（页面自身的白背景，underPageBackgroundColor
+         * 挡不住），看起来像「白屏一秒 → 动画突然开始」，比延迟一点开窗难看得多。
+         * 所以先把启动页塞进去，等 didFinish（页面首帧就绪）再摆窗口。 */
         webView.loadHTMLString(AppDelegate.loadingHTML(port: server.port), baseURL: nil)
+        /* 兜底：万一 didFinish 迟迟不来，也不能因为动画卡住就永远不显示窗口 */
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.showSplashIfNeeded() }
 
         server.start()
         if let e = server.lastError { alert("服务启动失败", e); return }
@@ -91,17 +103,261 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// 壳的启动页：与网页端 #bootSplash 是**同一段**「时光穿梭」动画（hold:true → 播到定格就停在那儿等服务端就绪）。
+    /// ⚠ 两份实现必须同步（index.html 里那份 hold:false，播满 3s 自己淡出），否则接棒会跳相位。
     static func loadingHTML(port: Int) -> String {
         """
-        <html><body style="margin:0;display:flex;align-items:center;justify-content:center;height:100vh;
-          font-family:-apple-system;background:#141414;color:#e8e8e8;text-align:center">
-          <div>
-            <div style="font-size:22px;font-weight:600">JavPaco 正在启动…</div>
-            <div style="margin-top:10px;color:#9a9a9a;font-size:13px">
-              首次启动需要把影库、名册载入内存，通常 20~30 秒<br>
-              本机服务地址：http://127.0.0.1:\(port)
-            </div>
-          </div>
+        <html><head><meta charset="utf-8"><style>
+          html,body { margin:0; height:100%; overflow:hidden; background:#05040c; color:#fff;
+            font-family:-apple-system,"PingFang SC","Hiragino Sans GB",sans-serif; }
+          #bootSplash { position:fixed; inset:0; overflow:hidden; background:#05040c; }
+          #bootSplash canvas { display:block; width:100%; height:100%; }
+          .bsp-vig { position:absolute; inset:0; pointer-events:none;
+            background:radial-gradient(circle at 50% 50%, rgba(0,0,0,0) 38%, rgba(3,2,8,.55) 78%, rgba(3,2,8,.9) 100%); }
+          .bsp-brand { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center;
+            pointer-events:none; opacity:0; }
+          .bsp-logo { font-size:clamp(30px,5.2vw,64px); font-weight:900; letter-spacing:2px; color:#fff;
+            border:2px solid rgba(255,138,216,.85); border-radius:16px; padding:12px 26px;
+            text-shadow:0 0 6px rgba(255,255,255,.95), 0 0 16px #ff8ad8, 0 0 34px rgba(255,45,149,.85), 0 0 62px rgba(178,107,255,.6);
+            box-shadow:0 0 18px rgba(255,45,149,.5), 0 0 44px rgba(178,107,255,.34), inset 0 0 16px rgba(255,45,149,.26);
+            animation:bspNeon 3.6s ease-in-out infinite; }
+          .bsp-logo span { color:#ffeaf9; text-shadow:0 0 6px rgba(255,255,255,.9), 0 0 15px #7fe9ff, 0 0 32px rgba(0,230,255,.8); }
+          @keyframes bspNeon { 0%,100% { box-shadow:0 0 18px rgba(255,45,149,.5), 0 0 44px rgba(178,107,255,.34), inset 0 0 16px rgba(255,45,149,.26); }
+            50% { box-shadow:0 0 26px rgba(255,45,149,.72), 0 0 62px rgba(178,107,255,.5), inset 0 0 20px rgba(255,45,149,.36); } }
+          .bsp-sub { margin-top:14px; font-size:13.5px; letter-spacing:6px; text-indent:6px; color:rgba(255,255,255,.62); }
+          .port { position:fixed; right:14px; bottom:12px; font-size:11px; color:rgba(255,255,255,.22); font-family:Menlo,monospace; }
+        </style></head><body>
+        <div id="bootSplash">
+          <canvas id="bspCanvas"></canvas>
+          <div class="bsp-vig"></div>
+          <div class="bsp-brand"><div class="bsp-logo">JAV<span>ぱこ</span></div><div class="bsp-sub">本地媒体库</div></div>
+        </div>
+        <div class="port">http://127.0.0.1:\(port)</div>
+        <script>
+                /* ── 开屏 · 时光穿梭（Canvas 2D） ──────────────────────────────────────────
+         * 3D 星流（x,y,z 投影成 2D，前后两帧连成尾迹）+ 时间隧道环 + 中心光核
+         * + 峰值白闪 + 霓虹灯牌收尾。「不清屏 + 半透明底覆盖」让尾迹自然拖出余晖。
+         *
+         * 时间轴 3.0s：
+         *   0.00–0.45  起步   星点稀疏、缓慢加速
+         *   0.45–2.05  穿梭   速度拉到峰值，尾迹拉长 + 粉青色散 + 隧道环飞掠 + 1.25s 白闪
+         *   2.05–2.55  减速   星流收回，霓虹灯牌从模糊中聚焦浮现
+         *   2.55–3.00  定格   末尾 0.35s 整屏淡出，把画面交给主页
+         *
+         * startAt：从时间轴的哪一秒开始播（客户端接棒用 —— 壳已经播过的秒数）。
+         * hold   ：true = 壳的启动页，播到定格就停在那儿等服务端就绪（不淡出）；
+         *          false = 网页端，播满 3s 自己淡出并回调 onEnd。
+         *
+         * ⚠ 这份代码在 index.html 与 AppDelegate.loadingHTML 里各有一份（壳那端 hold:true），
+         *   改动画必须两边同步，否则接棒会跳相位。
+         */
+        function jpBootWarp(opt) {
+          var el = opt.el, cv = opt.canvas, brand = opt.brand, vig = opt.vig
+          var ctx = (cv && cv.getContext) ? cv.getContext('2d') : null
+          if (!el || !ctx) { if (opt.onEnd) opt.onEnd(); return }
+
+          var W = 0, H = 0, CX = 0, CY = 0, FOV = 0, DPR = 1
+          function resize() {
+            /* ⚠ 别用满 DPR=2：星流是发光的模糊线条，1.5x 与 2x 肉眼几乎看不出差别，
+             * 但 retina 下画布像素量差 1.8 倍（2880x1800 → 2160x1350），而逐帧那次全屏
+             * fillRect（拖影靠它）是这版最大的开销。开屏只有 3 秒，省下来的全变成帧率。 */
+            DPR = Math.min(1.5, window.devicePixelRatio || 1)
+            W = el.clientWidth || window.innerWidth
+            H = el.clientHeight || window.innerHeight
+            cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR)
+            ctx.setTransform(DPR, 0, 0, DPR, 0, 0)
+            CX = W / 2; CY = H / 2; FOV = 0.62 * Math.min(W, H)
+          }
+          window.addEventListener('resize', resize)
+          resize()
+
+          var A = [255, 138, 216], B = [127, 233, 255], CORE = [255, 45, 149], RING = [178, 107, 255]
+          function rgba(c, a) { return 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + a + ')' }
+          function mix(c1, c2, t) { return [c1[0] + (c2[0] - c1[0]) * t, c1[1] + (c2[1] - c1[1]) * t, c1[2] + (c2[2] - c1[2]) * t] }
+          function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v }
+
+          var N = Math.round(Math.min(620, Math.max(320, W * H / 3000))), stars = [], i
+          function respawn(s, atFar) {
+            var r = Math.sqrt(Math.random()) * 1.05, a = Math.random() * Math.PI * 2
+            s.x = r * Math.cos(a); s.y = r * Math.sin(a)
+            s.z = atFar ? 1 : (0.12 + Math.random() * 0.88)
+            s.t = Math.random()                       // 配色插值因子
+            s.w = 0.55 + Math.random() * 0.75         // 粗细随机
+          }
+          for (i = 0; i < N; i++) { var s0 = {}; respawn(s0, false); stars.push(s0) }
+
+          var RINGS = 12, rings = []
+          for (i = 0; i < RINGS; i++) rings.push({ z: 0.06 + i / RINGS })
+
+          /* 两张贴图：光核与白闪。⚠ 每帧 createRadialGradient + 大面积 arc/fill 在 retina 上很贵
+           * （渐变纹理每帧重建），预渲染一次，之后只 drawImage + 改 globalAlpha。 */
+          function makeGlow(c0, c1) {
+            var cvs = document.createElement('canvas')
+            if (!cvs || !cvs.getContext) return null
+            cvs.width = cvs.height = 256
+            var g2 = cvs.getContext('2d')
+            if (!g2) return null
+            var rg = g2.createRadialGradient(128, 128, 0, 128, 128, 128)
+            rg.addColorStop(0, c0)
+            rg.addColorStop(0.45, c1)
+            rg.addColorStop(1, 'rgba(0,0,0,0)')
+            g2.fillStyle = rg; g2.fillRect(0, 0, 256, 256)
+            return cvs
+          }
+          var glowTex = makeGlow(rgba(CORE, 0.55), rgba(RING, 0.16))
+          var flashTex = makeGlow('rgba(255,255,255,1)', 'rgba(255,255,255,0.25)')
+
+          var T_TOTAL = 3.0, HOLD = !!opt.hold
+          function speedAt(t) {
+            if (t < 0.45) return 0.22 + 0.78 * Math.pow(t / 0.45, 3)
+            if (t < 2.05) return 1.00 + 1.75 * Math.pow((t - 0.45) / 1.60, 3)
+            if (t < 2.55) return 2.75 - 2.55 * (1 - Math.pow(1 - (t - 2.05) / 0.50, 3))
+            return 0.20 - 0.10 * clamp01((t - 2.55) / 0.45)
+          }
+
+          var start = Math.min(opt.startAt || 0, HOLD ? 2.6 : T_TOTAL - 0.02)
+          /* t0 = **第一帧**的时刻，而不是脚本执行时刻：窗口还没显示 / 页面在后台标签里时 rAF
+           * 会被 WebKit 暂停，用执行时刻会让动画一露脸就跳过前一段，看着像「卡了一下才动」。 */
+          var t0 = null
+          var last = 0, ended = false
+
+          /* 帧率自检：开屏卡不卡不能靠感觉，把每帧间隔都记下来，播完报出去 ——
+           * ① 走 JS bridge（壳写成 debugLog）；② 写进 document.title（壳在 didFinish 后读一次兜底）。
+           * 数据出现在 /tmp/javpaco-mac-debug.log：开屏帧率[壳]/[网页]。 */
+          var fpsArr = [], lastReportAt = 0, lastReportT = -9
+          /* ⚠ HOLD（壳）那端不能等播完再报：服务一就绪页面就被替换掉，rAF 立刻停，
+           * 永远等不到「播完」—— 所以壳端按时间轴每 1.2s 报一次（统计最近 120 帧）。 */
+          function jpFpsReport(force) {
+            if (!fpsArr.length) return
+            var nowMs = Date.now()
+            if (!force && nowMs - lastReportAt < 350) return
+            lastReportAt = nowMs
+            var a = fpsArr.slice(-120).sort(function (x, y) { return x - y })
+            function q(p) { return a[Math.min(a.length - 1, Math.floor(a.length * p))] }
+            var over32 = 0, over50 = 0
+            for (var k = 0; k < fpsArr.length; k++) { if (fpsArr[k] > 32) over32++; if (fpsArr[k] > 50) over50++ }
+            var m = '开屏帧率[' + (HOLD ? '壳' : '网页') + '] 帧数=' + fpsArr.length +
+              ' p50=' + q(0.5).toFixed(1) + 'ms p90=' + q(0.9).toFixed(1) + 'ms max=' + a[a.length - 1].toFixed(1) +
+              'ms >32ms=' + over32 + ' >50ms=' + over50
+            /* ⚠ 只有壳那端（hold:true）才用 title 回传：那页是 loadHTMLString 起来的，没有 window.webkit。
+             * 网页端写 title 会把浏览器标签页标题改成帧率文本（NAS / 手机端都会看见），所以不写。 */
+            if (HOLD) { try { document.title = 'JAVPACO-FPS ' + m } catch (_) {} }
+            try {
+              var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.javpaco
+              if (h) h.postMessage({ cmd: 'bridgeErr', cbId: -1, msg: m })
+            } catch (_) {}
+          }
+
+          function frame(now) {
+            if (t0 === null) {
+              t0 = now; last = now
+              /* 退化时长也从第一帧算起（bootSplashHide 用它算「已经播了多久」） */
+              try { window.__bspAt = Date.now() } catch (_) {}
+            }
+            var raw = (now - last) / 1000
+            var dt = Math.min(0.05, raw); last = now
+            if (raw > 0) fpsArr.push(raw * 1000)
+            var t = start + (now - t0) / 1000
+            if (HOLD) { if (t > 2.62) t = 2.62 }                    // 壳：定格等待，不淡出
+            else if (t >= T_TOTAL) { t = T_TOTAL; if (!ended) { ended = true; if (opt.onEnd) opt.onEnd() } }
+
+            var sp = speedAt(t)
+            var warp = clamp01((sp - 0.9) / 1.9)                    // 0=常态 1=极限穿梭
+            var rot = t * 0.16, cos = Math.cos(rot), sin = Math.sin(rot)
+            var outA = (!HOLD && t > 2.65) ? clamp01((t - 2.65) / 0.35) : 0
+
+            ctx.globalCompositeOperation = 'source-over'
+            ctx.fillStyle = 'rgba(5,4,12,' + (0.30 - 0.14 * warp).toFixed(3) + ')'
+            ctx.fillRect(0, 0, W, H)
+            ctx.globalCompositeOperation = 'lighter'
+
+            /* 中心光核：速度越高越亮越大 */
+            var coreR = (0.10 + 0.55 * warp) * Math.min(W, H)
+            if (glowTex) {
+              ctx.globalAlpha = 0.35 + 0.65 * warp
+              ctx.drawImage(glowTex, CX - coreR, CY - coreR, coreR * 2, coreR * 2)
+              ctx.globalAlpha = 1
+            }
+
+            /* 隧道环：一圈圈朝观众压过来 */
+            for (var ri = 0; ri < rings.length; ri++) {
+              var rg = rings[ri]
+              rg.z -= sp * dt * 0.85
+              if (rg.z <= 0.05) rg.z += 1
+              var rr = (0.34 / rg.z) * FOV
+              if (rr > Math.sqrt(W * W + H * H)) continue
+              var fade = Math.sin(clamp01(1 - rg.z) * Math.PI)
+              ctx.strokeStyle = rgba(RING, 0.055 * fade * (0.35 + 0.9 * warp))
+              ctx.lineWidth = 1 + 2.4 * (1 - rg.z) * (0.4 + 0.6 * warp)
+              ctx.beginPath(); ctx.arc(CX, CY, rr, 0, Math.PI * 2); ctx.stroke()
+            }
+
+            /* 星流：z 从 1 → 0 冲向观众，上一帧与当前帧连成尾迹 */
+            for (var si = 0; si < stars.length; si++) {
+              var s = stars[si]
+              var zp = s.z + sp * dt                                // 上一帧的 z（更大 = 更远）
+              s.z -= sp * dt
+              if (s.z <= 0.02) { respawn(s, true); continue }
+              var rx = s.x * cos - s.y * sin, ry = s.x * sin + s.y * cos
+              var k = FOV / s.z, kp = FOV / Math.max(zp, 0.021)
+              var x = CX + rx * k, y = CY + ry * k
+              var px = CX + rx * kp, py = CY + ry * kp
+              if (x < -80 || x > W + 80 || y < -80 || y > H + 80) { respawn(s, true); continue }
+
+              var depth = 1 - s.z                                   // 越近越亮越粗
+              var a = clamp01(depth * 1.5) * (0.35 + 0.65 * clamp01(s.z * 3))
+              var col = mix(A, B, s.t)
+              var lw = s.w * (0.5 + 2.6 * depth * (0.5 + warp))
+
+              /* 高速时的色散：左右各错开一点画一层粉 / 一层青 */
+              /* 高速段的色散要额外画两层（每条星 3 次 stroke，是星流里最贵的一段）：
+               * 只给「够近」的星做 —— 远处的错开一两个像素根本看不出来。 */
+              if (warp > 0.55 && depth > 0.22) {
+                var off = 1.2 + 3.4 * warp
+                ctx.lineWidth = lw * 0.8
+                ctx.strokeStyle = rgba(A, a * 0.30 * warp); ctx.beginPath(); ctx.moveTo(px - off, py); ctx.lineTo(x - off, y); ctx.stroke()
+                ctx.strokeStyle = rgba(B, a * 0.30 * warp); ctx.beginPath(); ctx.moveTo(px + off, py); ctx.lineTo(x + off, y); ctx.stroke()
+              }
+              ctx.lineWidth = lw
+              ctx.strokeStyle = rgba(mix(col, [255, 255, 255], 0.25 + 0.5 * warp), a)
+              ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(x, y); ctx.stroke()
+            }
+
+            /* 峰值白闪：穿梭最猛的那一瞬（1.25s 前后） */
+            var fl = Math.exp(-Math.pow((t - 1.25) / 0.13, 2)) * 0.5
+            if (fl > 0.01 && flashTex) {
+              var fr = Math.min(W, H) * 0.75
+              ctx.globalAlpha = fl
+              ctx.drawImage(flashTex, CX - fr, CY - fr, fr * 2, fr * 2)
+              ctx.globalAlpha = 1
+            }
+            ctx.globalCompositeOperation = 'source-over'
+
+            /* 灯牌：减速段浮现（2.02 → 2.52），末尾随整屏一起淡出 */
+            if (brand) {
+              var bi = clamp01((t - 2.02) / 0.5)
+              var sc = 1.16 - 0.16 * (1 - Math.pow(1 - bi, 3))
+              var bl = (1 - bi) * 12
+              brand.style.opacity = (bi * (1 - outA)).toFixed(3)
+              brand.style.transform = 'scale(' + sc.toFixed(4) + ')'
+              brand.style.filter = bl > 0.2 ? 'blur(' + bl.toFixed(2) + 'px)' : 'none'
+            }
+            if (vig) vig.style.opacity = (1 - outA).toFixed(3)
+            cv.style.opacity = (1 - outA).toFixed(3)
+
+            /* 壳那端的窗口很短（服务一就绪页面就被换掉），1.2s 报一次经常一次都发不出来 —— 0.4s 一次。 */
+            if (HOLD) { if (t - lastReportT >= 0.4) { lastReportT = t; jpFpsReport() } }   // 壳：周期性报
+            /* 播到 2.62s 就进定格（灯牌齐 + 星流缓漂移），**不自己淡出** —— 淡出交给 bootSplashHide
+             * 的 .bye（CSS transition）。好处：① 数据没到时画面是定格而不是黑屏；
+             * ② 壳与网页两端行为完全一致，接棒时不会出现「淡出到一半又亮回来」。 */
+            if (t > 2.62) { t = 2.62; if (!ended) { ended = true; jpFpsReport(true) } }
+            requestAnimationFrame(frame)
+          }
+          requestAnimationFrame(frame)
+        }
+        try { jpBootWarp({ el: document.getElementById('bootSplash'), canvas: document.getElementById('bspCanvas'),
+          brand: document.querySelector('#bootSplash .bsp-brand'), vig: document.querySelector('#bootSplash .bsp-vig'), hold: true }) } catch (e) {}
+        </script>
         </body></html>
         """
     }
@@ -141,12 +397,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         /* 外链（jav321 / javdb / 详情页番号链接页 / 刮削历史的图源按钮等）交给系统默认浏览器打开，
          * 不在应用内 WebView 跳转；应用自身 SPA（同一 127.0.0.1 主机）照常内嵌。 */
         webView.navigationDelegate = self
+        /* 开屏动画的底色（#08060f）垫进页面背后：壳的 loadingHTML 换成真实页面那一瞬，
+         * WKWebView 默认露白底会「闪一下」，动画看着就断成两段。 */
+        let splashBG = NSColor(red: 8.0 / 255, green: 6.0 / 255, blue: 15.0 / 255, alpha: 1)
+        if #available(macOS 12.0, *) { webView.underPageBackgroundColor = splashBG }
 
         let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900),
                            styleMask: [.titled, .closable, .miniaturizable, .resizable],
                            backing: .buffered, defer: false)
         win.title = "JavPaco"
         win.contentView = webView
+        win.backgroundColor = splashBG          // 窗口本身也垫同色，接棒时不会露白
         win.center()
         win.setFrameAutosaveName("javpaco.main")
         /* ⚠️ 血泪教训（0.5.1 崩溃，2026-10-16）：程序化创建的 NSWindow 默认 isReleasedWhenClosed = true，
@@ -164,7 +425,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         /* Dock 图标由用户偏好决定（设置 → 外观）。以前这里硬写死用 runtime/icon-512.png（一张方牌里
            排着好几个字的 PWA 图标），结果「没运行时是打包图标、一运行就被换成那张牌」—— 见 setDockIcon()。*/
         setDockIcon()
-        loadHome()
+        /* 这里原来还有一句 loadHome()：buildWindow 之后立刻去拉 8099，但 boot() 紧接着会用
+         * loadHTMLString 覆盖成启动页，等于白发一次请求（服务还没起时还会先白屏/报错页）。
+         * 首次启动的首页由 server.waitReady 回调里的 loadHome() 负责，删掉即可。 */
     }
 
     /* MARK: - 鼠标前进/后退侧键 → 网页 history.back() / goForward()
@@ -203,14 +466,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func loadHome() { webView.load(URLRequest(url: server.baseURL)) }
+    func loadHome() {
+        /* 把壳那边动画已经播过的毫秒数带给网页（_bsp=）：网页据此跳过入场动画、
+         * 循环动画用负延迟接着转 —— 否则用户会看到「壳动画 → 网页动画重新播一遍」两段。 */
+        var url = server.baseURL
+        if var comp = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            let ms = max(0, Int(Date().timeIntervalSince(splashStartAt) * 1000))
+            comp.queryItems = (comp.queryItems ?? []) + [URLQueryItem(name: "_bsp", value: String(ms))]
+            if let u = comp.url { url = u }
+        }
+        webView.load(URLRequest(url: url))
+    }
 
     @objc func showWindow(_ sender: Any?) {
         /* isReleasedWhenClosed=false 之后窗口永远不会被提前释放，这里的判空才真正可靠；
          * 关掉的窗口 makeKeyAndOrderFront 会把它重新摆出来（closed ≠ released）。 */
         if mainWindow == nil { buildWindow() }
+        windowShown = true
         mainWindow.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// 轮询启动页/首页的 title，抓开屏帧率自检结果写进日志（见 didFinish 里的说明）。
+    private func pollSplashFps(tries: Int) {
+        guard tries < 10 else { return }
+        webView.evaluateJavaScript("document.title") { [weak self] v, _ in
+            guard let self else { return }
+            if let s = v as? String, s.hasPrefix("JAVPACO-FPS") {
+                self.debugLog(s)
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.pollSplashFps(tries: tries + 1) }
+        }
+    }
+
+    /// 启动页首帧就绪后把窗口摆出来（只做一次）。见 boot() 里的说明。
+    func showSplashIfNeeded() {
+        guard !windowShown, let win = mainWindow else { return }
+        windowShown = true
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        debugLog("窗口显示（启动页首帧就绪，距 open \(Int(Date().timeIntervalSince(splashStartAt) * 1000))ms）")
     }
 
     // MARK: - 菜单栏
@@ -550,6 +846,29 @@ extension AppDelegate: WKScriptMessageHandler {
             let player = body["player"] as? String ?? "default"
             let cb = body["cbId"] as? Int ?? 0
             DispatchQueue.main.async { self.openExternal(path: path, url: url, player: player, cbId: cb) }
+        /* ---- 软件内下载（2026-10-19 对齐 Win 版 main.js 契约）----
+         * 前端 updDl()：{cmd:'download', url, mirror, name} → 进度经 window.__onNativeDl 回推；
+         * updDlCancel()：{cmd:'cancelDl'}；updReveal()：{cmd:'revealPath', path}（访达定位文件）。
+         * 实现见 Downloads.swift —— URLSession 下载 + 中断自动换镜像重试一次，行为与 Win 一致。 */
+        case "download":
+            let cb = body["cbId"] as? Int ?? 0
+            let u = (body["url"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+            let m = (body["mirror"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+            let nm = (body["name"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+            guard !u.isEmpty else { replyBridge(cb, "{}", "缺少下载地址"); return }
+            let ok = JpDownloadManager.shared.start(urlStr: u, mirrorStr: m, name: nm, webView: webView, cbId: cb)
+            replyBridge(cb, "{}", ok ? "" : "无法开始下载（地址无效）")
+        case "cancelDl":
+            JpDownloadManager.shared.cancel()
+            replyBridge(body["cbId"] as? Int ?? 0, "{}", "")
+        case "revealPath":
+            let p = (body["path"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+            guard !p.isEmpty, FileManager.default.fileExists(atPath: p) else {
+                replyBridge(body["cbId"] as? Int ?? 0, "{}", "文件不存在或已移动")
+                return
+            }
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)])
+            replyBridge(body["cbId"] as? Int ?? 0, "{}", "")
         /* ⚠️ fullscreen / pip / pipState / closePip 四个命令都在 2026-10-10 删除了：
          *   全屏改成前端软件全屏（不碰原生窗口），画中画整个取消。 */
         default:
@@ -946,6 +1265,16 @@ extension AppDelegate: WKNavigationDelegate {
     /// 页面就绪后跑一次播放器探测自检：这是设置→播放的真实链路（send → 原生探测 → 回执 →
     /// 网页回调），若有网页侧异常会被 replyBridge 的 try/catch 捕获并回传详情。
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        /* 启动页（第一份 loadHTMLString）首帧就绪 → 现在才把窗口摆出来，避免开窗先露白。
+         * 留 60ms 给 WebKit 一次实际绘制，否则仍可能闪一帧白。 */
+        if !windowShown {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in self?.showSplashIfNeeded() }
+            /* 开屏帧率自检：
+             * ⚠ loadHTMLString 起来的启动页里没有 window.webkit（bridge 不通），只能靠 title 回传；
+             * 而且服务一就绪页面就被换掉，太晚读就是主页的 title 了 —— 所以 0.5s 一轮轮询，
+             * 读到「JAVPACO-FPS」开头的 title 就记进日志。 */
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in self?.pollSplashFps(tries: 0) }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             let js = "(function(){try{ window.probePlayer && probePlayer(true) }" +
                 "catch(e){ try{ window.webkit.messageHandlers.javpaco.postMessage({cmd:'bridgeErr', cbId:-1, msg:'自检:'+String(e&&(e.stack||e.message)||e)}) }catch(_){}} })()"
