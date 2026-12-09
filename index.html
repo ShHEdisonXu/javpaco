@@ -7982,7 +7982,6 @@ function applyTune() {
   followRatios()
   applyLayoutVars()
 }
-const applyHomeTune = applyTune    // 兼容旧调用名
 
 /* ===== 全局版式：基准宽 + 等比自适应（任何显示器看到同一比例）=====
  * --design-w：各页 --*-maxw 的统一来源（默认 1820px，设置→偏好可改）。
@@ -8118,16 +8117,6 @@ window.syncFromStudio = syncFromStudio
 
 const ST_CANVAS = new URLSearchParams(location.search).get('st') === '1'   // 画布模式：被装修工作台嵌进 iframe 预览时
 if (ST_CANVAS) document.body.classList.add('st-canvas')
-/* 各页面可视化编辑的标题与按钮文案：每个页面都能编辑（主页/详情/女优详情/女优列表/排行/系列/影片库/设置/添加） */
-const EDIT_TITLE = {
-  home: '主页可视化编辑', movie: '影片详情页可视化编辑', actor: '女优详情页可视化编辑', lib: '影片库可视化编辑',
-  alist: '女优列表页可视化编辑', rank: '排行榜页可视化编辑', series: '系列 / 类别页可视化编辑',
-  sp: '设置页可视化编辑', add: '添加影片页可视化编辑'
-}
-const EDIT_BTN = {
-  home: '✎ 主页编辑', movie: '✎ 详情编辑', actor: '✎ 女优编辑', lib: '✎ 库编辑',
-  alist: '✎ 列表编辑', rank: '✎ 榜单编辑', series: '✎ 系列编辑', sp: '✎ 设置编辑', add: '✎ 添加页编辑'
-}
 function editModeOf() {            // 当前页能编辑什么；设置里关掉就永远 null
   if (ST_CANVAS) return null       // 画布里不再显示「编辑」按钮（外壳自己就是编辑器）
   if (PREF('editbtn') === '0') return null
@@ -10943,6 +10932,12 @@ function route__core() {
     /* ⚠ 必须在 addPageEl 被隐藏（display:none）之前读 scrollTop —— 隐藏后再读一律是 0 */
     try { ADD_SCROLL = addPageEl.scrollTop || 0 } catch (_) {}
     try { if (typeof aqbSaveCache === 'function') aqbSaveCache() } catch (_) {}
+    /* 2026-12-09 性能：添加页「媒体源」秒填会铺 3.5 万节点，是全站 DOM 累积的元凶
+     * （实测离开添加页后，后续所有页面都背着 4 万+ 节点跑样式/布局/GC）。
+     * 离开时清空：任务/队列/滚动位置已存 localStorage（aqbSaveCache + ADD_SCROLL），
+     * 媒体源秒填镜像也在 __jpSrc*Html / localStorage 里，下次 renderAdd() 会原样填回来。
+     * ⚠ 必须在读走 scrollTop 和存完缓存之后、容器被隐藏之前清 —— 隐藏后再读一律 0。 */
+    try { addPageEl.replaceChildren() } catch (_) {}
   }
   addPageEl.classList.toggle('open', addOn)
   if (addOn) {
@@ -10973,6 +10968,12 @@ function route__core() {
   const statsOn = h === '#/stats'
   const sitesOn = h === '#/sites'
   const movieOn = h.startsWith('#/movie/')
+  /* 2026-12-09 性能：离开的容器清空 DOM，避免切过的页常驻堆积（添加页在上方单独清）。
+   * 三个容器进入时都会 innerHTML 整段重建，弹层/播放器都在容器外且离开时已卸载，清空安全。
+   * 用 replaceChildren 而非 innerHTML=''（后者仍会为每个旧节点走一遍解析路径，稍慢）。 */
+  try { if (!(actorsOn || rankOn)) acPage.replaceChildren() } catch (_) {}
+  try { if (!(seriesOn || favOn || subsOn || osOn || libOn || statsOn || sitesOn)) listPage.replaceChildren() } catch (_) {}
+  try { if (!movieOn) moviePage.replaceChildren() } catch (_) {}
   acPage.classList.toggle('open', actorsOn || rankOn)
   listPage.classList.toggle('open', seriesOn || favOn || subsOn || osOn || libOn || statsOn || sitesOn)
   moviePage.classList.toggle('open', movieOn)
@@ -23520,6 +23521,9 @@ window.setAutoDlMax = async function () {
   }
 
   async function aqPoll() {
+    /* 2026-12-09：标签页不可见时跳过这轮请求（每 2s 两次 fetch），切回来下一轮自动恢复。
+     * 后台标签页发请求既浪费又可能被浏览器节流积压，队列/库序号同步不依赖"后台也要实时"。 */
+    try { if (document.hidden) return } catch (_) {}
     try {
       var d = null, sd = null
       try { d = await (await fetch('/api/scrape/queue', { cache: 'no-store' })).json() } catch (_) {}
@@ -23914,6 +23918,7 @@ window.setAutoDlMax = async function () {
     /* ③ 看门狗：锁超过 30 秒没释放（说明上一轮卡住了）就强行放行，避免三列永久「载入中…」
      *    2026-10-18 从 15s 放宽：单轮三个请求的超时上限是 10+14+10=34s，
      *    阈值比它短会在服务端卡顿时让两轮轮询叠在一起，反而更堵。 */
+    try { if (document.hidden) return } catch (_) {}   // 后台标签页不发三列轮询
     if (POLLING && Date.now() - _pollAt < 30000) return
     POLLING = true; _pollAt = Date.now()
     try {
@@ -25786,6 +25791,7 @@ window.setAutoDlMax = async function () {
   };
   function loadPreviews(force) {
     if (!PV.on) return;
+    try { if (document.hidden && !force) return } catch (_) {}   // 后台标签页不刷新预览清单
     var now = Date.now(); if (!force && now - PV.last < 15000) return; PV.last = now;
     fetch('/api/previews', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (d) {
       if (d && d.on === false) { PV.on = false; PV.set = {}; try { stopPreview() } catch (_) {} return; }   // 服务端权威状态（首屏 PREF 还没就绪时靠这条）
@@ -25944,6 +25950,7 @@ window.setAutoDlMax = async function () {
   var WARMED = {}, warmTimer = null;
   function warmVisible() {
     if (!PV.on) return;
+    try { if (document.hidden) return } catch (_) {}   // 后台标签页不预热缩略图
     var cards = document.querySelectorAll('#lbWall [data-code]');
     var codes = [];
     for (var i = 0; i < cards.length && codes.length < 40; i++) {
@@ -26223,7 +26230,7 @@ html.softfs-open footer { display: none !important; }
   /* 扫描是「页面加载之后」才被触发的（点重新扫描 / 添加目录后自动扫），
    * 光在加载时探一次不够 —— 那样横幅永远不出现。这里挂一个低频兜底轮询：
    * 空闲时 2.5 秒探一次（几乎无成本），一旦 running 立刻切回 1 秒高频。 */
-  setInterval(function () { if (!pollTimer) ensureWatch() }, 2500);
+  setInterval(function () { try { if (document.hidden) return } catch (_) {}; if (!pollTimer) ensureWatch() }, 2500);
 
   /* 路由切换 → 立刻探一次：切回影片库/添加页/任意页都能看到正在扫 */
   try {

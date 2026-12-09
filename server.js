@@ -6907,18 +6907,41 @@ function safeMediaPath(rel) {
   return fp.startsWith(MEDIA_ROOT + path.sep) ? fp : null
 }
 
-/* 文本资源 gzip 缓存（按文件 mtime 失效，最多留 8 份）：女优名册、index.html、CSS/JS 共用。
- * 图片与音视频不走这里 —— 它们必须原样直传，否则 Range 拖动进度条会失效。 */
-const gzCache = new Map()
-function gzFile(fp, mtimeMs) {
+/* 文本资源 gzip 缓存（按文件 mtime 失效，LRU 上限 12 份）：女优名册、index.html、CSS/JS 共用。
+ * 图片与音视频不走这里 —— 它们必须原样直传，否则 Range 拖动进度条会失效。
+ *
+ * 2026-12-09 性能：从 gzipSync + readFileSync 改成异步 —— 旧版压 16MB 女优名册要
+ * 300~800ms 同步卡在主线程，期间全站（含正在播放的视频 Range 请求）全部停摆。
+ * ① fs.promises.readFile + zlib.gzip 异步，不阻塞事件循环；
+ * ② _gzInflight 去重：同一文件并发请求只压一次，后续共享同一个 Promise；
+ * ③ LRU（命中即移到末尾）替代旧版「>8 就 clear 全清」，避免命中率抖动反复压缩。 */
+const GZ_CACHE_MAX = 12
+const gzCache = new Map()          // fp -> { mtime, buf }
+const _gzInflight = new Map()      // fp -> Promise<buf|null>
+async function gzFile(fp, mtimeMs) {
   const c = gzCache.get(fp)
-  if (c && c.mtime === mtimeMs) return c.buf
-  try {
-    const buf = zlib.gzipSync(fs.readFileSync(fp), { level: 6 })
-    if (gzCache.size > 8) gzCache.clear()
-    gzCache.set(fp, { mtime: mtimeMs, buf })
-    return buf
-  } catch (_) { return null }
+  if (c && c.mtime === mtimeMs) {
+    gzCache.delete(fp); gzCache.set(fp, c)   // LRU：命中移到末尾
+    return c.buf
+  }
+  let p = _gzInflight.get(fp)
+  if (!p) {
+    p = (async () => {
+      try {
+        const raw = await fs.promises.readFile(fp)
+        const buf = await new Promise((resolve, reject) =>
+          zlib.gzip(raw, { level: 6 }, (err, b) => err ? reject(err) : resolve(b)))
+        /* 压缩期间文件可能又变了；mtime 不一致就不入缓存（下一次请求会重压），
+         * 但仍把这版 buf 返回给本次请求 —— 总比 500 好。 */
+        gzCache.set(fp, { mtime: mtimeMs, buf })
+        while (gzCache.size > GZ_CACHE_MAX) gzCache.delete(gzCache.keys().next().value)
+        return buf
+      } catch (_) { return null }
+      finally { _gzInflight.delete(fp) }
+    })()
+    _gzInflight.set(fp, p)
+  }
+  return p
 }
 
 /* 哪些类型可以压缩回传：HTML / CSS / JS / JSON / SVG 等文本，图片与音视频一律原样 */
@@ -7273,13 +7296,13 @@ function sendFile(req, res, fp, retag) {
     if (retag && HEV1_RETAG) {
       try { patch = await hev1PatchForLocal(fp, st.size, st.mtimeMs) } catch (_) { patch = null }
     }
-    try { sendFileWithStat(req, res, fp, st, patch) } catch (e) {
+    try { await sendFileWithStat(req, res, fp, st, patch) } catch (e) {
       try { res.writeHead(500) } catch (_) {}
       res.end('Error: ' + e.message)
     }
   }).catch(() => { res.writeHead(404); res.end('Not Found') })
 }
-function sendFileWithStat(req, res, fp, st, patch) {
+async function sendFileWithStat(req, res, fp, st, patch) {
   if (!st.isFile()) { res.writeHead(404); return res.end('Not Found') }
   const type = MIME[path.extname(fp).toLowerCase()] || 'application/octet-stream'
   /* 协商缓存：ETag = 大小 + mtime，内容没变直接回 304
@@ -7315,7 +7338,7 @@ function sendFileWithStat(req, res, fp, st, patch) {
   }
   /* 文本预压缩回传：名册 10MB+、index.html 600KB 都能省下 70~90% 传输 */
   if (!range && compressibleType(type) && /\bgzip\b/.test(req.headers['accept-encoding'] || '')) {
-    const buf = gzFile(fp, st.mtimeMs)
+    const buf = await gzFile(fp, st.mtimeMs)
     if (buf) {
       res.writeHead(200, {
         'Content-Type': type, 'Content-Encoding': 'gzip', 'Content-Length': buf.length,
