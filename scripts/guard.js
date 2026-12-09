@@ -5,7 +5,7 @@
  *
  * 为什么不用 eslint：本仓库 17k 行单文件 + 29k 行 HTML，跑一遍标准规则集会刷出
  * 上千条存量告警，噪音淹没信号，最后一定会被 --quiet 掉。这里只保留**历史上真的
- * 出过事故**的 5 类检查，全部零误报，红了就是真的有问题。
+ * 出过事故**的 7 类检查，全部零误报，红了就是真的有问题。
  *
  * 每条检查都对应一次真实事故（见 javpaco-nas-deploy / javpaco-github-release 的踩坑记录）：
  *   ① 语法        —— 改完就是 SyntaxError，容器起不来
@@ -13,6 +13,8 @@
  *   ③ 运行时编译  —— new Function / eval 让语法错误推迟到点击那一刻
  *   ④ HTML 属性   —— onclick="a("b")" 被提前截断 → Unexpected end of input
  *   ⑤ Dockerfile  —— COPY 的源不存在，构建直接失败（sample-cache 那次的教训）
+ *   ⑥ 镜像完整性  —— server.js 会读的根文件没被 COPY，容器里静默缺失（本地跑得好好的）
+ *   ⑦ 合规        —— sample-cache 重回镜像（第三方影片封面/元数据，AUP + DMCA）
  *
  * 用法：node scripts/guard.js        全部检查，有问题退出码 1
  *      node scripts/guard.js --warn 只告警不失败
@@ -117,8 +119,11 @@ if (fs.existsSync(HTML)) {
 
 /* ---------------- ⑤ Dockerfile COPY 源存在性 ---------------- */
 const DOCKERFILE = path.join(ROOT, 'Dockerfile')
+let dockerSrc = ''
+let copiedNames = new Set()          // Dockerfile 带进镜像的文件/目录名（供 ⑥ 用）
 if (fs.existsSync(DOCKERFILE)) {
-  const lines = fs.readFileSync(DOCKERFILE, 'utf8').split('\n')
+  dockerSrc = fs.readFileSync(DOCKERFILE, 'utf8')
+  const lines = dockerSrc.split('\n')
   let checked = 0
   for (const raw of lines) {
     const ln = raw.trim()
@@ -130,6 +135,7 @@ if (fs.existsSync(DOCKERFILE)) {
     for (const s of sources) {
       if (/[*?\[]/.test(s)) continue                    // 通配符不静态判断
       if (/^https?:/i.test(s)) continue
+      copiedNames.add(path.basename(s.replace(/\/+$/, '')))
       const p = path.join(ROOT, s)
       checked++
       if (!fs.existsSync(p)) {
@@ -138,6 +144,41 @@ if (fs.existsSync(DOCKERFILE)) {
     }
   }
   notes.push(`⑤ Dockerfile：校验 ${checked} 个 COPY 源`)
+}
+
+/* ---------------- ⑥ 镜像完整性：server.js 读的根文件必须进镜像 ----------------
+ * 这一类事故最阴：本地跑（目录里什么都有）一切正常，容器里少个 json 就静默降级
+ * 或直接 500，而报错信息完全不提「你没 COPY 这个文件」。 */
+if (dockerSrc && fs.existsSync(SERVER)) {
+  /* runtime 生成的 / 可选的，不该要求 COPY */
+  const RUNTIME_OK = new Set([
+    'server-config.json', 'userdata.json', 'watch.json', 'media-path.txt',
+    'autoscan-state.json', 'roster-sync-state.json', 'deadlink.json',
+    'cache', 'actresses', 'actresses.json', 'sample-cache'
+  ])
+  const src = fs.readFileSync(SERVER, 'utf8')
+  const refs = new Set()
+  const re = /path\.join\(\s*UI_ROOT\s*,\s*'([^']+)'/g
+  let m
+  while ((m = re.exec(src))) refs.add(m[1].split('/')[0])
+  let n = 0
+  let bad = 0
+  for (const name of refs) {
+    if (RUNTIME_OK.has(name)) continue
+    n++
+    if (!copiedNames.has(name)) {
+      bad++
+      fail('⑥ 镜像完整性', 'Dockerfile', `server.js 会读 ${name}，但镜像里没有（加上 COPY，或确认它确实是运行时生成）`)
+    }
+  }
+  if (!bad) notes.push(`⑥ 镜像完整性：server.js 依赖的 ${n} 个根文件均在 COPY 清单里`)
+}
+
+/* ---------------- ⑦ 合规：sample-cache 不许回到镜像 ---------------- */
+if (dockerSrc && /^COPY\s+.*\bsample-cache\b/im.test(dockerSrc)) {
+  fail('⑦ 合规', 'Dockerfile', 'sample-cache 是第三方影片封面/元数据，不得随镜像分发（见 .gitignore 顶部说明）')
+} else if (dockerSrc) {
+  notes.push('⑦ 合规：sample-cache 未进镜像')
 }
 
 /* ---------------- 汇总 ---------------- */
@@ -149,7 +190,7 @@ const byCheck = problems.reduce((acc, p) => {
 for (const n of notes) console.log('  ' + n)
 
 if (!problems.length) {
-  console.log('\n✓ guard 全部通过（5 类检查，0 问题）')
+  console.log('\n✓ guard 全部通过（7 类检查，0 问题）')
   process.exit(0)
 }
 

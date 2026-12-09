@@ -2,7 +2,9 @@
 # 用法：改好影片文件夹路径后  docker compose up -d
 services:
   javpaco:
-    # 官方镜像（已内置影片示例数据 + 女优资料库）。
+    # 官方镜像（amd64 / arm64 双架构，docker 按机器自动选匹配的那个；内置女优资料库）。
+    # ⚠ 自 v0.5.4 起镜像**不再内置影片示例数据**（第三方封面/元数据，不合规也不该由镜像分发）。
+    #   想要开箱有内容：自备种子包挂到 /seed:ro，见下面 volumes 里的注释。
     # 想本地自己构建：注释掉 image 行，取消注释 build: .
     image: edisonxu123/javpaco:latest
     # build: .
@@ -40,4 +42,8 @@ services:
       #   升级镜像前可用 设置 → 备份 导出 JSON，装好后导入恢复。
       #   用官方镜像运行时删掉下面这行 —— 镜像内已自带全部程序文件。
       # - ".:/app"
+      # ↓ 可选：演示数据种子包（镜像已 ENV JP_SEED_DIR=/seed）。只读挂载即可，不会写你的宿主机。
+      #   目录结构：<种子包>/SEED_VER + <种子包>/movies/<番号>/{meta.json,images/}
+      #   仅在离线缓存为空（首次部署）时整包播入；缓存里已有数据则跳过，不覆盖任何东西。
+      # - "/你的种子包:/seed:ro"
     restart: unless-stopped

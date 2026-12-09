@@ -22,12 +22,15 @@
 npm ci --omit=dev
 node server.js /path/to/media 8090
 
-# Docker
-docker build -t javpaco .
+# Docker（镜像同时发布 linux/amd64 与 linux/arm64，docker 自动选匹配的那个）
+docker build -t javpaco .            # 或直接 docker pull edisonxu123/javpaco:latest
 docker run -d --name javpaco -p 8090:8090 \
   -v /path/to/media:/media \
   -v /path/to/cache:/app/cache \
   javpaco
+
+# 可选：想开箱看到演示内容，自备种子包挂到 /seed（只读）
+#   -v /path/to/seed:/seed:ro
 ```
 
 参照 `docker-compose.example.yml` 修改路径即可。
