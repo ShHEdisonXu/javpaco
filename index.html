@@ -2427,6 +2427,16 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || /^(localh
   .mv-playbar .pb-sub { margin-left: 14px; font-size: 12.5px; font-weight: 600; letter-spacing: 0; color: rgba(255,255,255,.78); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .mv-playbar.off { cursor: default; }
   .mv-playbar.off .pb-ic { background: rgba(255,255,255,.22); box-shadow: none; }
+  /* 2026-12-09：详情页常驻播放按钮。实测 hero 高 1793px（桌面）/3182px（移动），
+   * 原来的播放条埋在大图底部，首屏根本看不见、手机上要划很久。固定一个 ≥56px 的
+   * 红色按钮在右下（避开「详情编辑」胶囊），任何滚动位置都能一键开播。 */
+  .mv-fab-play { position: fixed; right: 20px; bottom: 76px; z-index: 870; display: inline-flex; align-items: center; gap: 10px; height: 64px; padding: 0 26px 0 20px; border: 1px solid rgba(255,255,255,.18); border-radius: 999px; background: linear-gradient(135deg, #ff3b5c, #c91038); color: #fff; font: inherit; font-size: 15px; font-weight: 800; letter-spacing: .3px; cursor: pointer; box-shadow: 0 12px 34px rgba(0,0,0,.55), 0 0 20px rgba(255,59,92,.4); transition: transform .18s, filter .18s; }
+  .mv-fab-play svg { width: 22px; height: 22px; flex: none; }
+  .mv-fab-play:hover { transform: translateY(-2px); filter: brightness(1.12); }
+  .mv-fab-play:active { transform: translateY(0); }
+  /* 播放器一旦打开就收起，别挡画面和进度条 */
+  body:has(.vwrap) .mv-fab-play, body:has(.mv-fanart.playing) .mv-fab-play { display: none; }
+  @media (max-width: 640px) { .mv-fab-play { right: 14px; bottom: 72px; height: 68px; padding: 0 28px 0 22px; font-size: 16px; } }
   .mv-fanart.playing { cursor: default; max-height: 94vh; }
   .mv-fanart.playing .mv-playbar, .mv-fanart.playing .code-label { display: none; }
   /* 播放中的弹层：只留播放器，容器跟着视频比例走（由脚本写内联 aspect-ratio）；
@@ -6486,7 +6496,8 @@ async function loadFolder(files) {
   LIB.sort((a, b) => b.mtime - a.mtime)
   LIB_CONNECTED = true
   acRosterClear()
-  await acDataReady
+  /* 用户主动选了本地文件夹，等一下名册没有体感问题；首页服务端这条链路绝不 await */
+  await (window.__jpActressReady ? window.__jpActressReady() : Promise.resolve())
   updateLibStatus(); renderLibrary()
   // 轮播：媒体库最新 5 部的横版 fanart，锚定左上角
   refreshHero()
@@ -10866,6 +10877,11 @@ function __jpNavBar (on) {
 }
 function route () {
   var h = location.hash
+  /* 这几个页面的内容依赖女优名册：深链接冷启动也可能在名册到位前就进页，
+   * 这里触发懒加载；loadActressData 完成后自己会 route() 重画，不会漏。 */
+  if (/^#\/(actors|actor\/|lib|ranking)/.test(h || '')) {
+    try { window.__jpActressReady && window.__jpActressReady() } catch (_) {}
+  }
   if (h !== route.__lastH) {
     route.__lastH = h
     try { __jpNavBar(true) } catch (_) {}
@@ -12440,6 +12456,7 @@ function renderMovie(codeEnc) {
   /* 2026-10-15：原来这里还挂了一排「本机播放器图标」（点哪个用哪个开）——
    * 用户决定取消，改成在 设置 → 播放 里用「＋ 选择文件」方块选定一个播放器。 */
   moviePage.innerHTML = `
+  ${localOk ? `<button class="mv-fab-play" onclick="event.stopPropagation();playEmbed(${x.lid})" title="开始观看（大图底部也有同一个入口）" aria-label="开始观看"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.2v13.6L19 12z"/></svg>开始观看</button>` : ''}
   <div class="mv-hero">
     ${fan ? `<div class="mv-bg" style="background-image:url('${fan}')"></div>` : ''}
     <div class="mv-wrap" data-mod="mvpage" data-st="mvpage">
@@ -12566,6 +12583,7 @@ async function renderOnlineMovie(codeEnc, libPending) {
   ].filter(Boolean)
   const samples = (m.samples || []).map(onImg)
   moviePage.innerHTML = `
+  ${inLibItem && hasLocalVideo(inLibItem) ? `<button class="mv-fab-play" onclick="event.stopPropagation();playEmbed(${inLibItem.lid})" title="开始观看（大图底部也有同一个入口）" aria-label="开始观看"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.2v13.6L19 12z"/></svg>开始观看</button>` : ''}
   <div class="mv-hero">
     ${fan ? `<div class="mv-bg" style="background-image:url('${fan}')"></div>` : ''}
     <div class="mv-wrap" data-mod="mvpage" data-st="mvpage">
@@ -21180,7 +21198,8 @@ async function applyServerItems(items, lite = false, root = '') {
   if (!lite) {
     libRender()
     acRosterClear()                              // 媒体库变了 → 重建女优名单缓存（含头像映射）
-    await acDataReady                            // 等 netflav 女优资料就绪再匹配
+    /* ⚠ 绝不 await 名册：4.1MB 下载会挡住首屏墙。名册到达后 loadActressData 会
+     * acRosterClear + renderLibrary 补一次匹配，用户看到的只是头像稍后补齐。 */
     const libIcoFilm = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" style="vertical-align:-1.5px;margin-right:2px"><rect x="3" y="5" width="18" height="14" rx="2"></rect><path d="M7 5v14M17 5v14M3 10h4M3 14h4M17 10h4M17 14h4"></path></svg>'
     const libIcoImg = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1.5px;margin-right:2px"><rect x="3" y="4" width="18" height="16" rx="2"></rect><circle cx="9" cy="10" r="2"></circle><path d="m21 15.5-4.5-4.5L7 20.5"></path></svg>'
     const _ls2 = document.getElementById('libStatus')
@@ -21487,6 +21506,19 @@ window.amkGroupDo = async function (i) {
   amkNote('已把 ' + Object.keys(map).length + ' 个名字合并到「' + keep.name + '」')
 }
 /* ================= netflav 女优资料加载（actresses.json + name-map.json） ================= */
+/* 2026-12-09：4.1MB 名册不进首屏关键路径。
+ * 旧写法在开屏 setTimeout 里 `const acDataReady = loadActressData()`，而 applyServerItems
+ * 却在外面 `await acDataReady` —— 一是 4.1MB 和 data.json 抢带宽（实测首卡 2836ms、
+ * actresses.json 2649ms 才发起），二是 acDataReady 是块内 const，块外引用是潜在
+ * ReferenceError（一路被 async 的 catch 吞掉，表面看不出）。
+ * 现在改成显式全局懒加载：首屏画完才拉；真正要用名册的地方统一走这个 promise。 */
+let _acPromise = null
+function acDataEnsure () {
+  if (!_acPromise) _acPromise = loadActressData().catch(() => false)
+  return _acPromise
+}
+window.__jpActressReady = acDataEnsure
+
 async function loadActressData() {
   /* 2026-12-09：名册类 JSON 从 no-store 改为 default。
    * 服务端这几个文件都带 ETag（内容一变 ETag 就变），走协商缓存后：
@@ -21507,6 +21539,8 @@ async function loadActressData() {
    * 否则先按 rankings.json 的站点值画完就定住了，与详情页不一致。 */
   if (location.hash === '#/actors' || location.hash.startsWith('#/actor/') || location.hash === '#/lib' ||
       location.hash === '#/ranking') route()
+  /* 首页也要补一次女优头像/罩杯映射：名册晚到时首屏墙已经画完了 */
+  else if (LIB_ALL && LIB_ALL.length) { try { renderLibrary() } catch (_) {} }
   return true
 }
 /* ★★ 开屏期间别抢主线程（2026-10-18）★★
@@ -21580,12 +21614,15 @@ window.__bootHeavy = function () {
    * 这里仍是同步执行（同一段内联脚本内），不会造成首屏闪白。 */
   route()
 
-  const acDataReady = loadActressData()
+  /* 2026-12-09：名册改为首屏画完后懒加载（acDataEnsure），这里不再提前发起 4.1MB 请求。
+   * 真正需要名册的页面由 route() 触发；首页则在下面首屏数据链走完后补一发。 */
 
   /* 先拉播放进度与个人数据（继续观看行 / 评分星级要用），再加载媒体库。
    * 首页渲染还依赖榜单（周榜行 / 今日推荐的选片），一起等 —— 两边都就绪后生成的 HTML
    * 才能与冷启动秒填的那份严格一致，从而命中「没变就不重建」的跳过分支（用户看到的就是「秒开且不闪」）。 */
   Promise.all([rankReady.catch(() => {}), loadWatch()]).then(() => loadUDB()).then(() => loadServerLib()).then(ok => {
+    /* 首屏墙已经画完（或确定拉不到），这时才拉 4.1MB 名册 —— 不再和 data.json 抢带宽 */
+    try { window.__jpActressReady && window.__jpActressReady() } catch (_) {}
     renderLibrary._bootCacheHold = false           // 真实数据已经处理过：缓存保护撤掉
     try { window.bootSplashHide() } catch (_) {}   // 数据链走完（无论成没成）→ 启动画面退场
     /* 没连上服务端 / 库里确实一条都没有 → 把秒填的缓存换成真实（空）状态，别留着过期的海报墙 */
