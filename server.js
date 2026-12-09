@@ -14645,14 +14645,22 @@ async function handleActorApi(req, res, p) {
     /* 115 网盘条目：文件本来就在已收录的网盘目录里，没有「绑定本地文件」这回事 —— 重扫一遍即可。
      * ⚠ 风控优化（2026-10-13）：**不清 V115_SNAP**。能绑到这里说明刚在「📂 匹配文件」里实时列过目录
      *   （matchCode → v115FindByCode 走实时），而 v115List 无论实时与否都会把结果写进快照，
-     *   所以这份快照已经是新鲜的 —— 直接重扫就能收录，省掉整树重打。 */
+     *   所以这份快照已经是新鲜的 —— 直接重扫就能收录，省掉整树重打。
+     * ★ 2026-10-22 修复「匹配成功却显示不了本地」（自 mac-app/staging 合并回主干）：115/网盘文件名解析出的
+     *   番号（常带 CD/前缀/后缀，如 4k688.com@ABC-123.mp4 → ABC-123）未必等于你先加详情页时用的番号，
+     *   扫描按文件名重算番号后对不上缓存里的详情页 → 两条独立条目、详情页永远 cachedOnly（无视频）
+     *   → 不显示「本地」、刷新也不变。所以这里必须跟本地分支一样记 manual-codes（relVideo→番号），
+     *   让扫描强制用你认领的番号，这样才能和详情页合并成同一条、详情页自动变在库。
+     *   键就是 matchCode 回传的那个完整 115 路径，扫描时 MANUAL_CODES[relVideo] 能精确命中。 */
     if (v115Rel(relVideo)) {
+      saveManualCode(relVideo, code)
       rescan()
       return json(res, { ok: true, code, relVideo, scanning: SCAN.running })
     }
-    /* WebDAV / 光鸭条目同理：文件本来就在网盘目录里，清快照重扫即可 */
+    /* WebDAV / 光鸭条目同理：文件本来就在网盘目录里，清快照重扫即可；同样要先记 manual-codes 强制番号 */
     if (davRel(relVideo)) {
       DAV_SNAP.clear()
+      saveManualCode(relVideo, code)
       rescan()
       return json(res, { ok: true, code, relVideo, scanning: SCAN.running })
     }
@@ -16240,6 +16248,15 @@ async function w115Claim(job, files) {
 async function w115ClaimNet(job, files) {
   const code = job.code
   job.status = 'rescanning'; job.note = ''; w115Save()
+  /* 修复（2026-10-27，自 mac-app/staging 合并回主干）：认领前强制失效 115 快照。
+   * v115FindByCode 走的是搜索 API（实时），而 rescan 的 v115Walk 读 V115_SNAP / V115_TREE ——
+   * 文件在快照建立之后才落盘时，复用旧缓存的重扫永远看不到新文件，条目一直 virtual
+   * （「在线资料无本地视频」），弹窗反复出现。
+   * ⚠ 关键在清 V115_SNAP；删 115-tree.json 对**当前进程**无效（V115_TREE 是常驻内存 Map，
+   *   V115_TREE_LOADED 已是 true），保留它是给下次冷启动留个干净起点：宁可多走一次全量列目录，
+   *   也不要让刚认领的文件继续隐身。 */
+  V115_SNAP = new Map()
+  try { fs.rmSync(v115TreePath(), { force: true }) } catch (_) {}
   rescan()
   await waitScanDone()
   enqueuePreview(code)
