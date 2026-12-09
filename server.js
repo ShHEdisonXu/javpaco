@@ -21,9 +21,55 @@ const fs = require('fs')
 const path = require('path')
 const os = require('os')
 const zlib = require('zlib')
+const dnsPromises = require('dns').promises
 const { execFile } = require('child_process')
 /* mdc-ng 规则引擎：规则逐字取自已解包的 mdc-ng v1.36.0 内嵌 provider YAML（rules/mdc-ng/）*/
 const MDCNG = require('./mdcng')
+
+/* meta.json 读盘缓存。
+ * 为什么要有：/api/scrape/list 每请求都要遍历 cache/movies 下全部子目录、逐个 stat+read+parse 上千个
+ * meta.json，全是**同步** IO —— 1.4k 个文件能把事件循环占住上百毫秒，期间其它请求（含 /api/scan）全部排队。
+ * 这里按 (mtimeMs,size) 做校验缓存：文件没变直接命中，被重写（刮削/改名/手动编辑）自动失效，
+ * 对外语义与原实现完全一致（仍是「读不到就 null」）。容量与体积双上限，防止巨型媒体库吃穿内存。 */
+const MCACHE = new Map()
+const MCACHE_MAX_N = 2500                 // 最多缓存条数
+const MCACHE_MAX_B = 96 * 1024 * 1024     // 最多缓存字符数（≈字节，meta 全是 ASCII/UTF-8 混合，够用）
+let MCACHE_B = 0
+function mcDrop(code) {
+  const old = MCACHE.get(code)
+  if (old) { MCACHE_B -= old.b; MCACHE.delete(code) }
+}
+function readMovieCache(code) {
+  const f = movieCacheFile(code)
+  let st
+  try { st = fs.statSync(f) } catch (_) { mcDrop(code); return null }
+  const hit = MCACHE.get(code)
+  if (hit && hit.m === st.mtimeMs && hit.s === st.size) {
+    MCACHE.delete(code); MCACHE.set(code, hit)   // 命中提到队尾（LRU）
+    return hit.d
+  }
+  let txt
+  try { txt = fs.readFileSync(f, 'utf8') } catch (_) { mcDrop(code); return null }
+  let d
+  try { d = JSON.parse(txt) } catch (_) { mcDrop(code); return null }
+  mcDrop(code)
+  MCACHE.set(code, { m: st.mtimeMs, s: st.size, b: txt.length, d })
+  MCACHE_B += txt.length
+  while (MCACHE.size > MCACHE_MAX_N || MCACHE_B > MCACHE_MAX_B) {
+    const k = MCACHE.keys().next().value
+    if (k === undefined) break
+    mcDrop(k)
+  }
+  return d
+}
+/* 写/删 meta.json 后主动失效，避免同毫秒内重写（size 与 mtime 都没变）时读到旧值 */
+function dropMovieCache(code) { try { mcDrop(code) } catch (_) {} }
+/* 写 meta.json 的唯一入口：写盘后立刻让读缓存失效（同毫秒同长度的重写也能读到新值） */
+function writeMovieCacheFile(code, meta) {
+  fs.mkdirSync(path.dirname(movieCacheFile(code)), { recursive: true })
+  fs.writeFileSync(movieCacheFile(code), JSON.stringify(meta, null, 2))
+  dropMovieCache(code)
+}
 
 /* 解析媒体目录：命令行参数 > media-path.txt > ~/Movies > ./media */
 function readMediaPathFile() {
@@ -1254,15 +1300,32 @@ async function onlineImageGet(u, { timeout = 20000 } = {}) {
   try { url = new URL(decodeURIComponent(raw)) } catch (_) { throw new Error('图片地址不合法') }
   if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('不允许的图片协议')
   if (!IMG_HOST_OK.test(url.hostname)) throw new Error('不允许的图片来源')
-  /* JavDB 图床（tp.spfcas.com 等）国内直连即通，固定直连不走代理 */
+  /* JavDB 图床（tp.spfcas.com 等）国内直连即通，固定直连不走代理。
+   * fetch 默认自动跟随跳转，等于绕过了 hostname 白名单之后的最后一道口子：只要图床返回一个
+   * 302 指向 http://127.0.0.1:8090/api/config，服务器就会把内网响应当图片拉回来。
+   * 这里改成手动跟随，每一跳都重新做白名单 + 内网地址校验。 */
   const ac = new AbortController()
   const timer = setTimeout(() => ac.abort(), timeout)
   try {
-    const r = await fetch(url.href, { signal: ac.signal, headers: { 'User-Agent': 'Dart/3.5 (dart:io)', Referer: url.origin + '/' } })
-    if (!r.ok) throw new Error('图片源返回 ' + r.status)
-    let buf = Buffer.from(await r.arrayBuffer())
-    buf = imgMaybeDecrypt(buf)
-    return { buf, type: r.headers.get('content-type') || 'image/jpeg' }
+    let cur = url
+    for (let hop = 0; hop < 4; hop++) {
+      if (!IMG_HOST_OK.test(cur.hostname)) throw new Error('不允许的图片来源')
+      await assertPublicHost(cur.hostname)
+      const r = await fetch(cur.href, { signal: ac.signal, redirect: 'manual', headers: { 'User-Agent': 'Dart/3.5 (dart:io)', Referer: cur.origin + '/' } })
+      if (r.status >= 300 && r.status < 400) {
+        const loc = r.headers.get('location')
+        try { if (r.body) await r.body.cancel() } catch (_) {}
+        if (!loc) throw new Error('图片源跳转地址缺失')
+        cur = new URL(loc, cur)
+        if (cur.protocol !== 'https:' && cur.protocol !== 'http:') throw new Error('不允许的图片协议')
+        continue
+      }
+      if (!r.ok) throw new Error('图片源返回 ' + r.status)
+      let buf = Buffer.from(await r.arrayBuffer())
+      buf = imgMaybeDecrypt(buf)
+      return { buf, type: r.headers.get('content-type') || 'image/jpeg' }
+    }
+    throw new Error('图片跳转次数过多')
   } finally { clearTimeout(timer) }
 }
 /* 女优：按名字搜索（线上没有全量名册接口），名字归一化后精确比对，不行就取第一条 */
@@ -6151,18 +6214,82 @@ function siteIconExisting(key) {
  * 没有 proxyEnabled（默认=开）→ 被判成「关」→ 全部直连 → 墙外站全超时 ——
  * 这就是「网站卡片没有原版 logo」的根因。另外图标抓取**不查 DIRECT_HOSTS 白名单**：
  * 白名单是给刮削用的（那些源必须直连）；抓 logo 走代理即使国内站也由 clash 规则分流，不亏。 */
-function siteIconFetch(url, timeout) {
+/* ---------- 内网地址（SSRF）拦截 ----------
+ * /api/sites/img 是「服务器替客户端去取任意 http(s) 地址」的端点：不改的话它就是一个现成的内网跳板，
+ * u=http://192.168.1.1/、u=http://169.254.169.254/latest/meta-data/、u=http://127.0.0.1:8090/api/config
+ * 都能让服务器代为访问，且响应体会以 base64 回给调用方。
+ * 规则：域名（含每一跳重定向）解析出的**所有**地址都必须是公网地址，任何私有/环回/链路本地/保留段一律拒绝。
+ * 同时把解析结果交给 socket 的 lookup 复用，避免「校验用一次 DNS、真正连接又解析一次」的 DNS rebinding 空档。 */
+function ipIsPrivate(ip) {
+  const s = String(ip || '').trim().toLowerCase()
+  if (!s) return true
+  if (s === '::' || s === '::1') return true
+  if (s.startsWith('::ffff:')) return ipIsPrivate(s.slice(7))
+  if (s.includes(':')) {
+    if (/^f[cd][0-9a-f]{2}:/.test(s)) return true      // fc00::/7 唯一本地
+    if (/^fe[89ab][0-9a-f]:/.test(s)) return true      // fe80::/10 链路本地
+    if (/^ff/.test(s)) return true                     // 组播
+    if (/^64:ff9b::/.test(s)) return true              // NAT64
+    if (/^2001:(db8|0{1,4}):/.test(s)) return true     // 文档段 / Teredo
+    return false
+  }
+  const p = s.split('.').map(Number)
+  if (p.length !== 4 || p.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return true
+  const a = p[0], b = p[1]
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 169 && b === 254) return true              // 链路本地（含云元数据 169.254.169.254）
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 168) return true
+  if (a === 192 && (b === 0 || b === 88)) return true  // 保留 / 6to4 中继任播
+  if (a === 100 && b >= 64 && b <= 127) return true    // CGNAT 100.64/10
+  /* ⚠ 198.18.0.0/15 刻意**不拦**：这台机器上的 mihomo/clash 开着 fake-ip（fake-ip-range 198.18.0.1/16），
+   * 容器内所有域名都会被解析成 198.18.x.x 再交给 TUN 路由。把这一段判成内网 = 所有站点图标、封面抓取全挂。
+   * 代价是「直接填 198.18.x.x」这种地址不会被拦，但它只会被 mihomo 当成域名代理解析，落不到内网。
+   * 真正需要拦的私有段（10/172.16-31/192.168/127/169.254/100.64）仍在下面照拦。 */
+  if (a === 198 && b === 51) return true
+  if (a === 203 && b === 0) return true
+  if (a >= 224) return true                            // 组播 / 保留
+  return false
+}
+/* 校验并返回可用的解析地址（IPv4 优先）。不合法直接 throw，调用方按「取图失败」处理即可。 */
+async function assertPublicHost(hostname) {
+  const h = String(hostname || '').replace(/^\[|\]$/g, '').trim().toLowerCase()
+  if (!h) throw new Error('地址不合法')
+  if (h === 'localhost' || /\.(localhost|local|internal|lan|home|intranet|corp)$/.test(h)) throw new Error('不允许访问内网地址')
+  const literal = /^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(':')
+  if (literal) {
+    if (ipIsPrivate(h)) throw new Error('不允许访问内网地址')
+    return h
+  }
+  let addrs = []
+  try { addrs = await dnsPromises.lookup(h, { all: true, verbatim: true }) } catch (_) { throw new Error('地址解析失败') }
+  if (!addrs.length) throw new Error('地址解析失败')
+  for (const a of addrs) if (ipIsPrivate(a.address)) throw new Error('不允许访问内网地址')
+  const v4 = addrs.find(a => a.family === 4)
+  return (v4 || addrs[0]).address
+}
+async function siteIconFetch(url, timeout) {
+  let u
+  try { u = new URL(url) } catch (_) { throw new Error('地址不合法') }
+  if (!/^https?:$/.test(u.protocol)) throw new Error('协议不支持')
+  const ip = await assertPublicHost(u.hostname)   // 302 递归调用本函数，所以每一跳都会被校验
   return new Promise((resolve, reject) => {
-    let u
-    try { u = new URL(url) } catch (_) { return reject(new Error('地址不合法')) }
-    if (!/^https?:$/.test(u.protocol)) return reject(new Error('协议不支持'))
     const mod = u.protocol === 'http:' ? http : https
     const pxy = proxyUrl()
     const rq = mod.get({
       hostname: u.hostname, port: u.port || (u.protocol === 'http:' ? 80 : 443),
       path: u.pathname + u.search,
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36', Accept: 'text/html,image/*,*/*' },
-      ...(u.protocol === 'https:' && pxy ? { agent: tunnelAgent(pxy) } : {}),
+      /* 直连时复用上面校验过的解析结果，杜绝「校验后重新解析」被 DNS rebinding 绕过；
+       * 走代理时连接目标是代理本身（目标域名在 CONNECT 里交给代理解析），不能再钉 IP。 */
+      ...(u.protocol === 'https:' && pxy ? { agent: tunnelAgent(pxy) } : {
+        /* ⚠ Node 20+ 默认 autoSelectFamily，lookup 会以 all:true 被调用、要求回**数组**；
+         * 只回一个字符串会直接 ERR_INVALID_IP_ADDRESS（实测踩过），两种签名都得给。 */
+        lookup: (hn, opts2, cb) => {
+          const fam = ip.includes(':') ? 6 : 4
+          return (opts2 && opts2.all) ? cb(null, [{ address: ip, family: fam }]) : cb(null, ip, fam)
+        }
+      }),
       timeout: timeout || 6000
     }, rsp => {
       if (rsp.statusCode >= 300 && rsp.statusCode < 400 && rsp.headers.location) {
@@ -7740,6 +7867,39 @@ function json(res, obj) {
   res.end(b)
 }
 
+/* 大 JSON 响应的「gzip + ETag + 短 TTL」发送器。
+ * /api/scrape/list 在千部级别时是 2.4MB 明文 JSON，手机端走 WiFi 也要好几秒；而内容 5 秒内基本不变。
+ * 做法：服务端按 key 缓存序列化结果（含 gzip 副本），5 秒内直接复用；同时给 ETag，
+ * 浏览器第二次请求只拿到 304，不再重复传 2.4MB。Cache-Control 用 no-cache（允许缓存但每次必校验），
+ * 保证刚刮完的条目下一次请求就能看到。 */
+const BIG_JSON_CACHE = new Map()
+function sendJsonCached(req, res, key, ttlMs, build) {
+  const now = Date.now()
+  let c = BIG_JSON_CACHE.get(key)
+  if (!c || now - c.at > ttlMs) {
+    const buf = Buffer.from(JSON.stringify(build()))
+    c = { at: now, buf, gz: null, etag: '"' + crypto.createHash('sha1').update(buf).digest('hex').slice(0, 20) + '"' }
+    BIG_JSON_CACHE.set(key, c)
+    if (BIG_JSON_CACHE.size > 24) {   // 只会有一两个 key，这里纯属兜底
+      for (const k of BIG_JSON_CACHE.keys()) { if (k !== key) BIG_JSON_CACHE.delete(k) }
+    }
+  }
+  if (String(req.headers['if-none-match'] || '') === c.etag) {
+    res.writeHead(304, { ETag: c.etag, 'Cache-Control': 'private, no-cache', Vary: 'Accept-Encoding' })
+    return res.end()
+  }
+  const head = { ETag: c.etag, 'Cache-Control': 'private, no-cache', Vary: 'Accept-Encoding', 'Content-Type': 'application/json; charset=utf-8' }
+  if (/\bgzip\b/i.test(String(req.headers['accept-encoding'] || '')) && c.buf.length > 2048) {
+    if (!c.gz) c.gz = zlib.gzipSync(c.buf, { level: 4 })   // level 4：2.4MB 约 10ms，压到 1/6
+    head['Content-Encoding'] = 'gzip'
+    head['Content-Length'] = c.gz.length
+    res.writeHead(200, head)
+    return res.end(c.gz)
+  }
+  head['Content-Length'] = c.buf.length
+  res.writeHead(200, head)
+  return res.end(c.buf)
+}
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = []
@@ -8510,9 +8670,7 @@ function movieCacheFile(code) {
   const safe = String(code).replace(/[^\w.-]/g, '_')
   return path.join(cacheDir(), 'movies', safe, 'meta.json')
 }
-function readMovieCache(code) {
-  try { return JSON.parse(fs.readFileSync(movieCacheFile(code), 'utf8')) } catch (_) { return null }
-}
+
 /* 刮削产物外发（CFG.metaMode）：inline=跟视频放一起（番号文件夹内 poster/fanart 平铺，Kodi/Emby/Infuse 直读）。
  * 不开启则仅存缓存——缓存目录本身可在设置里改到任意路径（含媒体盘），结构与镜像等价，无需单独镜像。每次刮削/手动修改后自动同步。 */
 function mirrorMeta(code) {
@@ -8955,8 +9113,7 @@ async function movieDetail(code, refresh) {
         magnets: magnets.length ? magnets : (oldCache.magnets || [])
       })
       try {
-        fs.mkdirSync(path.dirname(movieCacheFile(code)), { recursive: true })
-        fs.writeFileSync(movieCacheFile(code), JSON.stringify(meta, null, 2))
+        writeMovieCacheFile(code, meta)
       } catch (_) {}
     } else {
       meta = readMovieCache(code)   // 抓取失败 → 回落缓存（离线读取）
@@ -8993,7 +9150,7 @@ async function movieDetail(code, refresh) {
         /* 只在还没记过的时候追加一次：refresh（详情页「刷新磁力」）每次都会重取评论，
          * 无条件追加会让 meta.source 变成「xxx + javdb评论 + javdb评论 + …」并写回 meta.json。 */
         if (!/javdb评论/.test(String(meta.source || ''))) meta.source = (meta.source ? meta.source + ' + ' : '') + 'javdb评论'
-        try { fs.mkdirSync(path.dirname(movieCacheFile(code)), { recursive: true }); fs.writeFileSync(movieCacheFile(code), JSON.stringify(meta, null, 2)) } catch (_) {}
+        try { writeMovieCacheFile(code, meta) } catch (_) {}
       }
     }
   } catch (_) {}
@@ -9020,8 +9177,7 @@ async function movieDetail(code, refresh) {
         }
         if (!/javdb/.test(String(meta.source || ''))) meta.source = (meta.source ? meta.source + ' + ' : '') + 'javdb'
         try {
-          fs.mkdirSync(path.dirname(movieCacheFile(code)), { recursive: true })
-          fs.writeFileSync(movieCacheFile(code), JSON.stringify(meta, null, 2))
+          writeMovieCacheFile(code, meta)
         } catch (_) {}
       }
     }
@@ -14645,22 +14801,20 @@ async function handleActorApi(req, res, p) {
     /* 115 网盘条目：文件本来就在已收录的网盘目录里，没有「绑定本地文件」这回事 —— 重扫一遍即可。
      * ⚠ 风控优化（2026-10-13）：**不清 V115_SNAP**。能绑到这里说明刚在「📂 匹配文件」里实时列过目录
      *   （matchCode → v115FindByCode 走实时），而 v115List 无论实时与否都会把结果写进快照，
-     *   所以这份快照已经是新鲜的 —— 直接重扫就能收录，省掉整树重打。
-     * ★ 2026-10-22 修复「匹配成功却显示不了本地」（自 mac-app/staging 合并回主干）：115/网盘文件名解析出的
-     *   番号（常带 CD/前缀/后缀，如 4k688.com@ABC-123.mp4 → ABC-123）未必等于你先加详情页时用的番号，
-     *   扫描按文件名重算番号后对不上缓存里的详情页 → 两条独立条目、详情页永远 cachedOnly（无视频）
-     *   → 不显示「本地」、刷新也不变。所以这里必须跟本地分支一样记 manual-codes（relVideo→番号），
-     *   让扫描强制用你认领的番号，这样才能和详情页合并成同一条、详情页自动变在库。
-     *   键就是 matchCode 回传的那个完整 115 路径，扫描时 MANUAL_CODES[relVideo] 能精确命中。 */
+     *   所以这份快照已经是新鲜的 —— 直接重扫就能收录，省掉整树重打。 */
     if (v115Rel(relVideo)) {
+      /* 2026-10-22 修复「匹配成功却显示不了本地」：115/网盘文件名解析出的番号常带 CD/前缀/后缀
+       * （如 4k688.com@ABC-123.mp4 → ABC-123），未必等于你先加详情页时用的番号；扫描按文件名重算番号
+       * 后对不上缓存里的详情页 → 两条独立条目、详情页永远 cachedOnly（无视频）。这里记 manual-codes，
+       * 让扫描强制用你认领的番号。键是 matchCode 回传的完整 115 路径，扫描时 MANUAL_CODES[relVideo] 能命中。 */
       saveManualCode(relVideo, code)
       rescan()
       return json(res, { ok: true, code, relVideo, scanning: SCAN.running })
     }
-    /* WebDAV / 光鸭条目同理：文件本来就在网盘目录里，清快照重扫即可；同样要先记 manual-codes 强制番号 */
+    /* WebDAV / 光鸭条目同理：文件本来就在网盘目录里，清快照重扫即可 */
     if (davRel(relVideo)) {
       DAV_SNAP.clear()
-      saveManualCode(relVideo, code)
+      saveManualCode(relVideo, code)   /* 同上：网盘文件名番号 ≠ 详情页番号，必须固定成认领的那个 */
       rescan()
       return json(res, { ok: true, code, relVideo, scanning: SCAN.running })
     }
@@ -14904,7 +15058,7 @@ async function handleActorApi(req, res, p) {
      * 这样 /data.json 下发的地址本身就变了（否则前端拿到的永远是缓存里那条旧地址，
      * 媒体库即便重新拉数据也还是旧封面）。 */
     meta.imgFix = Date.now()
-    try { fs.writeFileSync(movieCacheFile(code), JSON.stringify(meta, null, 2)) } catch (e) { return json(res, { ok: false, error: '元数据写入失败：' + e.message }) }
+    try { writeMovieCacheFile(code, meta) } catch (e) { return json(res, { ok: false, error: '元数据写入失败：' + e.message }) }
     mirrorMeta(code)   // 选了「跟视频放一起」时同步平铺到番号文件夹
     patchDataItem(code)   // 内存里的库条目立刻补上 webPoster，不用等整库重扫
     /* 源图换了 → 之前那张的所有档位缩略图全部作废。
@@ -15823,7 +15977,7 @@ function localSourceForCode(code) {
       posterCands: (r.posterCands || []).slice(0, 6), fanartCands: (r.fanartCands || []).slice(0, 6)
     }
     if (m.imgCands) delete m.imgCands.custom
-    try { fs.writeFileSync(movieCacheFile(code), JSON.stringify(m, null, 2)) } catch (_) {}
+    try { writeMovieCacheFile(code, m) } catch (_) {}
     const has = {}
     for (const f of SC_TEXT_FIELDS.concat(['actors', 'genres'])) {
       const v = f === 'release' ? (r.date || r.release) : r[f]
@@ -15857,7 +16011,7 @@ function localSourceForCode(code) {
     if (!r) {
       const msg = src === 'javdb' ? '线上搜不到「' + code + '」（未收录或线路不通）' : '页面里没有「' + code + '」的信息（该站未收录或被反爬挡住）'
       pick(src, msg)
-      try { fs.writeFileSync(movieCacheFile(code), JSON.stringify(m, null, 2)) } catch (_) {}
+      try { writeMovieCacheFile(code, m) } catch (_) {}
       return json(res, { ok: false, error: src + '：' + msg, sourcesAll: scrapeSourcesOverview(code, m) })
     }
     r.sourceId = src
@@ -15872,7 +16026,7 @@ function localSourceForCode(code) {
     pick(src, '')
     try {
       fs.mkdirSync(path.dirname(movieCacheFile(code)), { recursive: true })
-      fs.writeFileSync(movieCacheFile(code), JSON.stringify(m, null, 2))
+      writeMovieCacheFile(code, m)
     } catch (_) {}
     mirrorMeta(code)
     const has = {}
@@ -15920,7 +16074,7 @@ function localSourceForCode(code) {
       if (!changed.length) return json(res, { ok: false, error: '没有可保存的字段' })
       m.manualEditedAt = new Date().toISOString()
       m.scrapedAt = new Date().toISOString()
-      try { fs.writeFileSync(movieCacheFile(code), JSON.stringify(m, null, 2)) } catch (e) { return json(res, { ok: false, error: '写入失败：' + e.message }) }
+      try { writeMovieCacheFile(code, m) } catch (e) { return json(res, { ok: false, error: '写入失败：' + e.message }) }
       mirrorMeta(code); patchDataItem(code)
       return json(res, { ok: true, code, changed })
     }
@@ -16000,7 +16154,7 @@ function localSourceForCode(code) {
     } else return json(res, { ok: false, error: '不支持的字段：' + field })
     try {
       fs.mkdirSync(path.dirname(movieCacheFile(code)), { recursive: true })
-      fs.writeFileSync(movieCacheFile(code), JSON.stringify(m, null, 2))
+      writeMovieCacheFile(code, m)
     } catch (_) {}
     mirrorMeta(code)
     patchDataItem(code)
@@ -16082,8 +16236,7 @@ function localSourceForCode(code) {
       m.fields.title = { v: t, src: '手动' }
       m.scrapedAt = new Date().toISOString()
       try {
-        fs.mkdirSync(path.dirname(movieCacheFile(it.code)), { recursive: true })
-        fs.writeFileSync(movieCacheFile(it.code), JSON.stringify(m, null, 2))
+        writeMovieCacheFile(it.code, m)   // 统一写盘入口：顺带让读缓存失效
         mirrorMeta(it.code)
       } catch (e) { return json(res, { ok: false, error: '写入离线数据失败：' + e.message }) }
     }
@@ -16091,7 +16244,8 @@ function localSourceForCode(code) {
     if (it.scrapeTitle || it.scraped) it.pending = false
     return json(res, { ok: true, code: it.code, title: it.scrapeTitle || it.title, pending: !!it.pending })
   }
-  if (p === '/api/scrape/list') return json(res, { ok: true, items: scrapedVirtualItems() })
+  /* 已刮削列表：千部量级 2.4MB，走 gzip + ETag + 5 秒缓存（原来是每次重新遍历磁盘再全量明文返回） */
+  if (p === '/api/scrape/list') return sendJsonCached(req, res, 'scrape-list', 5000, () => ({ ok: true, items: scrapedVirtualItems() }))
   if (p === '/api/scrape/remove') {
     const code = String(body.code || '').trim()
     const root = path.join(cacheDir(), 'movies')
@@ -16248,10 +16402,9 @@ async function w115Claim(job, files) {
 async function w115ClaimNet(job, files) {
   const code = job.code
   job.status = 'rescanning'; job.note = ''; w115Save()
-  /* 修复（2026-10-27，自 mac-app/staging 合并回主干）：认领前强制失效 115 快照。
-   * v115FindByCode 走的是搜索 API（实时），而 rescan 的 v115Walk 读 V115_SNAP / V115_TREE ——
-   * 文件在快照建立之后才落盘时，复用旧缓存的重扫永远看不到新文件，条目一直 virtual
-   * （「在线资料无本地视频」），弹窗反复出现。
+  /* 修复（2026-10-27）：认领前强制失效 115 快照。v115FindByCode 走的是搜索 API（实时），
+   * 而 rescan 的 v115Walk 读 V115_SNAP / V115_TREE —— 文件在快照建立之后才落盘时，复用旧缓存的
+   * 重扫永远看不到新文件，条目一直 virtual（「在线资料无本地视频」），弹窗反复出现。
    * ⚠ 关键在清 V115_SNAP；删 115-tree.json 对**当前进程**无效（V115_TREE 是常驻内存 Map，
    *   V115_TREE_LOADED 已是 true），保留它是给下次冷启动留个干净起点：宁可多走一次全量列目录，
    *   也不要让刚认领的文件继续隐身。 */
