@@ -47,11 +47,10 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || /^(localh
     --bg-rgb: 11,11,15;       /* 背景色 RGB 值（渐变遮罩 rgba(var(--bg-rgb),x) 用） */
     --input-bg: transparent;          /* 输入框 / 下拉框底色（glass 主题在下方覆盖；不能写 var(--input-bg) 自引用——CSS 循环依赖会让整个变量失效，连带 background 简写整体作废） */
     --radius: 10px;
-    /* ===== 全局版式基准 =====
-       --design-w：所有页面的默认最大宽度（各页 --*-maxw 都指向它，改一处全站生效）。
-       --fit-scale：窗口比 --design-w 窄时整页等比缩小的比例（脚本按 innerWidth 算），
-       宽屏 = 1（居中在 --design-w 内），窄屏 = 视口宽 / --design-w，保证任何显示器版式一致。 */
-    --design-w: 1820px;
+    /* ===== 全局版式基准（响应式：内容铺满任意比例，不再固定 1820px 居中） =====
+       --design-w：各页内容区宽度基准，铺满视口；宽屏多列/窄屏少列，21:9/方屏/竖屏都不留白、不横向溢出。
+       --fit-scale：保留给旧 calc 兼容，恒为 1；字号倍率统一走 --font-scale。 */
+    --design-w: 100%;
     --fit-scale: 1;
     --mv-maxw: var(--design-w);   /* 影片详情页 */
     --ac-maxw: var(--design-w);   /* 女优详情页 */
@@ -713,10 +712,11 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || /^(localh
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
     overflow-x: hidden;
-    /* 等比自适应：窗口窄于 --design-w 时整页等比缩小（--fit-scale 由脚本按视口算出，可在设置→偏好关掉）。
-       用 zoom 而非 transform：zoom 不会给 fixed 定位元素造出新的包含块，导航/弹窗/浮层位置不受影响。
-       老浏览器不认 zoom 时自动忽略，退回「内容按视口宽自己排」的常规响应式表现。 */
-    zoom: var(--fit-scale, 1);
+    /* 响应式铺满：版式靠 flex/grid 按视口自动增减列，不再整页等比缩放。
+       zoom 只跟随用户主动调的字号倍率（--font-scale，默认 1 = 不缩放），不随屏幕/窗口变化——
+       这样任何比例显示器看到的字号都一致、内容铺满，且字号仍是用户可控的。
+       用 zoom 而非 transform：zoom 不会给 fixed 定位元素造出新的包含块，导航/弹窗/浮层位置不受影响。 */
+    zoom: var(--font-scale, 1);
   }
   ::-webkit-scrollbar { height: 8px; width: 8px; }
   ::-webkit-scrollbar-thumb { background: #2c2c35; border-radius: 4px; }
@@ -2211,9 +2211,23 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || /^(localh
   .mvcard-done.pct { background: rgba(var(--accent-rgb), .85); border-color: transparent; }
   .mvcard-prog { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; z-index: 3; background: rgba(255,255,255,.22); }
   .mvcard-prog > i { display: block; height: 100%; background: rgba(var(--accent-rgb), .95); }
-  /* 播放器：自绘控制条（进度/音量/倍速/字幕/A-B循环/截图/画中画/全屏/下一部）+ 手势 */
+  /* 播放器 OSD（2026-12-09 按 Jellyfin/Emby 观感重排）：
+   *   ① 顶栏：返回箭头 + 影片标题，随控制条一起显隐（原来只有一个右上角 ✕）；
+   *   ② 底栏两行：第一行「当前时间 ── 进度条 ── 总时长」（时间标签夹住轨道，Jellyfin 同款），
+   *      第二行圆形图标键：左 ⏪10 / ⏯ / ⏩10 / ⏭，右 音量 / 画质 / 倍速 / 截图 / 外接 / 全屏。
+   * 功能与交互（手势、键盘、缩略图、idle 4s 隐藏）全部保持原样，只换皮不换行为。 */
   .vwrap { position: absolute; inset: 0; background: #000; user-select: none; -webkit-user-select: none; }
   .vwrap video { position: absolute; inset: 0; width: 100%; height: 100%; background: #000; object-fit: contain; }
+  /* 顶栏：纯展示，不接指针事件（否则整条会挡住手势层的单击/双击/滑动）；
+   * 返回键是它的兄弟节点、单独绝对定位，所以照样可点。 */
+  .vosd-top { position: absolute; left: 0; right: 0; top: 0; z-index: 5; display: flex; align-items: center; gap: 6px;
+    padding: calc(14px + env(safe-area-inset-top, 0px)) 16px 48px 64px;
+    background: linear-gradient(180deg, rgba(0,0,0,.74), rgba(0,0,0,.36) 52%, transparent);
+    pointer-events: none; transition: opacity .25s, transform .25s; }
+  .vtop-title { font-size: 14.5px; font-weight: 650; color: rgba(255,255,255,.95); letter-spacing: .2px;
+    max-width: min(760px, 72%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    text-shadow: 0 1px 10px rgba(0,0,0,.65); }
+  .vwrap.idle .vosd-top { opacity: 0; transform: translateY(-6px); }
   /* 加载/缓冲指示（2026-10-15 重做）：**顶部一条流光扫描线**。
    * 历史：最早是「转圈 + 缓冲中文字」→ 精简成居中的一条横条 → 用户仍嫌它挡画面、老式。
    * 现在彻底移到画面**顶部**（离内容最远，绝不压住画面中央）：
@@ -2246,27 +2260,30 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || /^(localh
     background: rgba(0,0,0,.55); border: 1.5px solid rgba(255,255,255,.35); color: #fff; font-size: 30px;
     opacity: 0; transition: opacity .18s; }
   .vbig.on { opacity: 1; }
-  /* 底部控制条 */
-  .vcc { position: absolute; left: 0; right: 0; bottom: 0; z-index: 5; padding: 32px 18px 12px;
-    background: linear-gradient(180deg, transparent, rgba(0,0,0,.60) 30%, rgba(0,0,0,.84) 62%, rgba(0,0,0,.94));
+  /* 底部控制条：两行（进度行 + 按钮行），渐变比原来更长更淡，接近 Jellyfin 的柔和过渡 */
+  .vcc { position: absolute; left: 0; right: 0; bottom: 0; z-index: 5; padding: 56px 16px calc(10px + env(safe-area-inset-bottom, 0px));
+    background: linear-gradient(180deg, transparent, rgba(0,0,0,.42) 24%, rgba(0,0,0,.78) 58%, rgba(0,0,0,.93));
     transition: opacity .25s, transform .25s; }
   .vwrap.idle .vcc { opacity: 0; pointer-events: none; transform: translateY(8px); }
-  /* 进度条：缓冲 + 已播 + 拖点 + A-B 区段 + 悬停时间 */
-  .vprog { position: relative; height: 18px; cursor: pointer; touch-action: none; }
-  .vprog .vpr-track { position: absolute; left: 0; right: 0; top: 50%; height: 5px; transform: translateY(-50%);
-    border-radius: 999px; background: rgba(255,255,255,.22); overflow: hidden; transition: height .15s; }
-  .vprog:hover .vpr-track, .vprog.drag .vpr-track { height: 7px; }
-  .vpr-buf { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: rgba(255,255,255,.32); border-radius: 999px; }
+  /* 第一行：时间标签夹住进度轨道 */
+  .vseek { display: flex; align-items: center; gap: 12px; }
+  .vseek .vprog { flex: 1 1 auto; min-width: 0; }
+  /* 进度条：细轨道（4px，hover 加到 6px）+ 缓冲 + 已播 + 拖点 + 悬停时间/缩略图 */
+  .vprog { position: relative; height: 22px; cursor: pointer; touch-action: none; }
+  .vprog .vpr-track { position: absolute; left: 0; right: 0; top: 50%; height: 4px; transform: translateY(-50%);
+    border-radius: 999px; background: rgba(255,255,255,.26); overflow: hidden; transition: height .12s; }
+  .vprog:hover .vpr-track, .vprog.drag .vpr-track { height: 6px; }
+  .vpr-buf { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: rgba(255,255,255,.34); border-radius: 999px; }
   .vpr-play { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: var(--accent, #e50914); border-radius: 999px; }
   .vpr-ab { position: absolute; top: 0; bottom: 0; background: rgba(255,255,255,.55); border-radius: 2px; display: none; }
-  .vprog .vpr-dot { position: absolute; top: 50%; left: 0; width: 15px; height: 15px; border-radius: 50%;
+  .vprog .vpr-dot { position: absolute; top: 50%; left: 0; width: 13px; height: 13px; border-radius: 50%;
     background: var(--accent, #e50914); transform: translate(-50%,-50%) scale(0); transition: transform .15s; box-shadow: 0 0 8px rgba(0,0,0,.6); }
   .vprog:hover .vpr-dot, .vprog.drag .vpr-dot { transform: translate(-50%,-50%) scale(1); }
-  .vpr-tip { position: absolute; bottom: 20px; transform: translateX(-50%); padding: 3px 9px; border-radius: 7px;
+  .vpr-tip { position: absolute; bottom: 24px; transform: translateX(-50%); padding: 3px 9px; border-radius: 7px;
     background: rgba(0,0,0,.85); color: #fff; font-size: 12px; font-variant-numeric: tabular-nums; display: none; pointer-events: none; white-space: nowrap; }
   .vprog:hover .vpr-tip, .vprog.drag .vpr-tip { display: block; }
   /* 悬停缩略图（ffmpeg 抽帧生成中/未生成时自动隐藏） */
-  .vpr-thumb { position: absolute; bottom: 38px; transform: translateX(-50%); width: 168px; aspect-ratio: 16/9;
+  .vpr-thumb { position: absolute; bottom: 42px; transform: translateX(-50%); width: 168px; aspect-ratio: 16/9;
     border-radius: 10px; border: 1px solid rgba(255,255,255,.22); box-shadow: 0 12px 40px rgba(0,0,0,.65);
     display: none; pointer-events: none; z-index: 6; }
   .vpr-thumb.on { display: block; }
@@ -2275,32 +2292,44 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || /^(localh
   .vbadge { position: absolute; top: 2px; right: 2px; min-width: 15px; height: 15px; line-height: 15px;
     border-radius: 999px; background: var(--accent, #e50914); color: #fff; font-size: 10px; font-weight: 700;
     padding: 0 4px; text-align: center; pointer-events: none; }
-  /* 控制按钮行 */
-  .vctl { display: flex; align-items: center; gap: 4px; margin-top: 6px; }
-  .vpbtn { min-width: 36px; height: 36px; padding: 0 9px; border-radius: 10px; border: 0; background: transparent; color: #fff; font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 5px; white-space: nowrap; transition: background .15s, color .15s; }
-  .vpbtn:hover { background: rgba(255,255,255,.18); }
+  /* 控制按钮行：左「主控组」+ 右「功能组」，圆形图标键（Jellyfin 的观感：无边框、无底色、hover 浮一个淡圆） */
+  .vctl { display: flex; align-items: center; gap: 2px; margin-top: 2px; }
+  .vctl-main { display: flex; align-items: center; gap: 2px; flex: none; margin-left: -8px; }
+  .vpbtn { min-width: 44px; height: 44px; padding: 0; border-radius: 50%; border: 0; background: transparent;
+    color: #fff; font-size: 12.5px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    white-space: nowrap; transition: background .15s, color .15s, transform .12s; }
+  .vpbtn:hover { background: rgba(255,255,255,.15); }
+  .vpbtn:active { transform: scale(.93); }
   .vpbtn.on { color: var(--accent-tint, #ff8091); }
-  .vsep { width: 1px; height: 18px; margin: 0 5px; flex: none; background: rgba(255,255,255,.17); }
+  /* 主播放键整条里最大（Jellyfin 也是这个层级：⏯ 比两侧大一号）。
+   * 图标给到 32px：PICONS.play/pause 的路径只占 viewBox 的 58%，24px 图上只有 14px，太小。 */
+  .vpbtn-play { width: 52px; height: 52px; }
+  .vpbtn-play svg { width: 32px; height: 32px; }
+  /* 带文字的小胶囊键（画质 / 倍速 / 跳过片头） */
+  .vpbtn-txt { width: auto; min-width: 0; padding: 0 12px; border-radius: 999px; font-size: 12.5px; font-weight: 600; letter-spacing: .2px; }
+  .vsep { width: 1px; height: 18px; margin: 0 7px; flex: none; background: rgba(255,255,255,.17); }
   .vpbtn svg { display: block; }
-  .vtime { color: rgba(255,255,255,.94); font-size: 13px; font-variant-numeric: tabular-nums; padding: 0 10px; white-space: nowrap; }
-  .vtime b { font-weight: 600; }
-  .vtime span { opacity: .62; }
+  /* 时间标签：夹在进度条两端，等宽制表数字防抖 */
+  .vtime { color: rgba(255,255,255,.92); font-size: 12.5px; font-variant-numeric: tabular-nums;
+    padding: 0; white-space: nowrap; flex: none; min-width: 46px; }
+  .vtime-cur { text-align: left; font-weight: 650; }
+  .vtime-dur { text-align: right; color: rgba(255,255,255,.60); }
   /* 音量：悬停展开横向滑条 */
   .vvol { display: flex; align-items: center; }
   .vvol-slider { width: 0; overflow: hidden; transition: width .2s; display: flex; align-items: center; }
   .vvol:hover .vvol-slider, .vvol.open .vvol-slider { width: 84px; }
   .vvol input[type=range] { width: 76px; accent-color: var(--accent, #e50914); margin: 0 6px; }
   /* 弹出菜单（倍速 / 字幕 / 更多） */
-  .vmenu { position: absolute; right: 14px; bottom: 96px; z-index: 7; min-width: 132px; padding: 6px; border-radius: 12px;
-    background: rgba(18,18,24,.95); border: 1px solid rgba(255,255,255,.14); color: #fff; display: none; flex-direction: column;
-    box-shadow: 0 14px 44px rgba(0,0,0,.55); max-height: 52vh; overflow-y: auto; }
+  .vmenu { position: absolute; right: 16px; bottom: 116px; z-index: 7; min-width: 142px; padding: 6px; border-radius: 14px;
+    background: rgba(20,20,26,.96); border: 1px solid rgba(255,255,255,.13); color: #fff; display: none; flex-direction: column;
+    box-shadow: 0 18px 50px rgba(0,0,0,.62); max-height: 52vh; overflow-y: auto; }
   .vmenu.on { display: flex; }
-  .vmenu button { text-align: left; font-size: 13px; padding: 9px 12px; border-radius: 8px; background: transparent; border: 0; color: rgba(255,255,255,.85); cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .vmenu button { text-align: left; font-size: 13px; padding: 9px 12px; border-radius: 9px; background: transparent; border: 0; color: rgba(255,255,255,.86); cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   .vmenu button:hover { background: rgba(255,255,255,.12); color: #fff; }
   .vmenu button.cur { color: var(--accent-tint, #ff8091); font-weight: 700; }
   .vmenu .vm-h { font-size: 11px; color: rgba(255,255,255,.45); padding: 5px 12px 3px; letter-spacing: .6px; }
   /* 桌面端隐藏「更多」溢出菜单按钮时也允许挤出滚动 */
-  .vctl-right { margin-left: auto; display: flex; align-items: center; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+  .vctl-right { margin-left: auto; display: flex; align-items: center; gap: 2px; overflow-x: auto; scrollbar-width: none; }
   .vctl-right::-webkit-scrollbar { display: none; }
   /* 控制按钮全部直接常显，不再收进「⋯ 更多」折叠菜单（2026-10-09）：
    * 倍速 / 截图 / 画中画 / 全屏 / 下一部 / 音量 常驻右侧；清晰度按钮保留
@@ -2310,11 +2339,14 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || /^(localh
   .vtoast.on { display: flex; }
   .vtoast button { border: 1px solid rgba(255,255,255,.3); background: transparent; color: #fff; font-size: 12.5px; padding: 5px 11px; border-radius: 999px; cursor: pointer; }
   .vtoast button:hover { background: rgba(255,255,255,.16); }
-  /* 移动端播放器：控制按钮加大、隐藏 hover 交互改为点按 */
+  /* 移动端播放器：按钮热区加大、隐藏 hover 交互改为点按 */
   @media (pointer: coarse) {
-    .vpbtn { min-width: 42px; height: 40px; font-size: 14px; }
-    .vcc { padding: 26px 8px 8px; }
-    .vtime { font-size: 11.5px; padding: 0 4px; }
+    .vpbtn { min-width: 46px; height: 46px; }
+    .vpbtn-play { width: 56px; height: 56px; }
+    .vpbtn-play svg { width: 28px; height: 28px; }
+    .vcc { padding: 46px 10px calc(8px + env(safe-area-inset-bottom, 0px)); }
+    .vseek { gap: 8px; }
+    .vtime { font-size: 11.5px; min-width: 40px; }
     .vbig { width: 64px; height: 64px; font-size: 26px; }
     .vvol .vvol-slider { width: 84px; }   /* 无 hover：常驻展开 */
   }
@@ -2456,11 +2488,13 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || /^(localh
    *   于是「弹层模式播放」时屏幕上压根没有关闭按钮（只有点遮罩 / Esc 两条路，卡住时都像失灵）。
    *   而且 .modal-close 的 z-index 只有 2，被 .vshade(3) / .vcc(5) 盖住 —— 就算还在也点不到。
    *   所以：**播放器自己常驻一个 ✕（z-index 9，在 .vshade 之上），两种模式都显示**。 */
-  .vwrap .vclose { position: absolute; top: 12px; right: 14px; z-index: 9; display: flex; width: 34px; height: 34px; border-radius: 50%; align-items: center; justify-content: center; font-size: 15px; color: #fff; background: rgba(0,0,0,.45); border: 1px solid rgba(255,255,255,.25); cursor: pointer; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
-  .vwrap .vclose:hover { background: rgba(0,0,0,.75); }
-  /* 常驻但别碍眼：鼠标不动（控制条已隐藏）时淡化到 35%，一动就回来 */
-  .vwrap .vclose { transition: opacity .25s, background .15s; }
-  .vwrap.idle .vclose { opacity: .35; }
+  /* 关闭 / 返回：2026-12-09 从右上角 ✕ 挪到左上角返回箭头（Emby·Jellyfin 播放器的位置），
+   * 与「按层级返回」的全局动线一致（见 jpBack()：播放器 → 详情页 → 列表 → 主页）。 */
+  .vwrap .vclose { position: absolute; top: calc(10px + env(safe-area-inset-top, 0px)); left: 12px; z-index: 9; display: flex; width: 42px; height: 42px; padding: 0; border-radius: 50%; align-items: center; justify-content: center; color: #fff; background: rgba(0,0,0,.32); border: 0; cursor: pointer; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); transition: opacity .25s, background .15s; }
+  .vwrap .vclose:hover { background: rgba(0,0,0,.62); }
+  .vwrap .vclose svg { display: block; }
+  /* 常驻但别碍眼：控制条隐藏后淡化到 26%，鼠标一动就回来（保证任何状态下都关得掉） */
+  .vwrap.idle .vclose { opacity: .26; }
   /* 弹层模式若还有 .modal-close 残留（例如先渲染了头图再起播），也要抬到播放器各层之上 */
   .modal-hero:has(.vwrap) .modal-close, .modal:has(.vwrap) .modal-close { z-index: 30; }
   .mv-sub { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; color: var(--text-dim); font-size: var(--mv-sub-fs, 13px); margin-bottom: 9px; }
@@ -5105,9 +5139,9 @@ setTimeout(function () { try { window.__jpBootFlush() } catch (_) {} }, 9000)
             </select>
           </div>
           <div class="sp-row">
-            <div class="l">页面基准宽度<small>全站统一排版宽度，1200–2560（默认 1820）；点「应用」会连带统一各页单独调过的宽度。<b>窗口比它窄时整页还会等比缩小</b>，所以调大 = 内容更精细也更小，调小 = 更大更粗</small></div>
+            <div class="l">内容最大宽度<small>响应式铺满：内容随窗口自动增减列，任意屏幕比例都不留白。超宽屏（如 21:9）可设一个上限，避免卡片被拉得过长；<b>0 = 不限，完全铺满（默认）</b></small></div>
             <span style="display:inline-flex;gap:8px;align-items:center;flex:0 0 auto">
-              <input type="number" id="optDesignW" min="1200" max="2560" step="20" style="width:86px;background:var(--input-bg);border:1px solid rgba(255,255,255,.09);border-radius:8px;color:var(--text);padding:8px 10px;font:inherit;font-size:13px;outline:none;text-align:center">
+              <input type="number" id="optDesignW" min="0" max="3200" step="20" style="width:86px;background:var(--input-bg);border:1px solid rgba(255,255,255,.09);border-radius:8px;color:var(--text);padding:8px 10px;font:inherit;font-size:13px;outline:none;text-align:center">
               <button class="lib-btn" onclick="unifyPageWidth(document.getElementById('optDesignW').value)">应用</button>
             </span>
           </div>
@@ -5169,8 +5203,7 @@ setTimeout(function () { try { window.__jpBootFlush() } catch (_) {} }, 9000)
         <div class="sp-card sp-grp">
           <div class="sp-grp-t">🛠 编辑与排查<small>平时用不到，排查问题或调版面时才开</small></div>
           <div class="sp-row">
-            <div class="l">可视化编辑按钮<small>主页 / 详情页右下角显示「编辑」按钮，可实时调模块尺寸与封面比例</small></div>
-            <label class="sp-switch"><input type="checkbox" id="optEditBtn" checked><i></i></label>
+            <div class="l">版式已固化<small>可视化装修编辑已移除：全站版式统一为一套自适应样式，随窗口比例自动增减列，无需再逐页调整</small></div>
           </div>
           <div class="sp-row">
             <div class="l">刮削来源标注绝对路径<small>在「刮削内容」面板标出影片文件 / NFO / 海报 / 缓存图的绝对路径（可点击复制），排查时才开</small></div>
@@ -5220,11 +5253,7 @@ setTimeout(function () { try { window.__jpBootFlush() } catch (_) {} }, 9000)
             </span>
           </div>
           <div class="sp-row" style="border-bottom:none">
-            <div class="l">窗口变窄时跟着缩小
-              <small>默认关：<b>字号只由上面的倍率决定，全屏和非全屏完全一致</b>，窗口变窄只是一屏装得更少。
-              开启＝旧行为：窗口越小整页等比越小（一屏装下的数量不变，但字会跟着变小）—— 也就是「全屏和非全屏字体看起来不一样」的原因。</small>
-            </div>
-            <label class="sp-switch"><input type="checkbox" id="optFitShrink"><i></i></label>
+            <div class="l">响应式铺满<small>版式按视口自动增减列：宽屏多列、窄屏少列，21:9 / 方屏 / 竖屏都不留白、不缩放。字号由上面的倍率单独控制，与屏幕比例无关。</small></div>
           </div>
         </div>
       </section>
@@ -7948,13 +7977,8 @@ function fitFanToImage(el, url) {
   if (img.complete && img.naturalWidth) apply()              // 命中缓存的同步兜底
 }
 function applyTune() {
-  HT_ROWS.forEach(r => applyOneRow(r, HTUNE))
-  MV_ROWS.forEach(r => { if (!GLOBAL_KEYS[r.k]) applyOneRow(r, MVTUNE) })   // 全局比例只认主页那份，避免互相覆盖
-  ACTOR_ROWS.forEach(r => { if (!GLOBAL_KEYS[r.k]) applyOneRow(r, ATUNE) })
-  LIB_ROWS.forEach(r => { if (!GLOBAL_KEYS[r.k]) applyOneRow(r, LBTUNE) })
-  /* 各 PG 页（女优列表/榜单/系列/设置/添加）的参数也要套：原来漏了这行，
-   * 调过的留白/字号只在当次会话生效，刷新就回到默认 */
-  Object.keys(PG_ROWS).forEach(mk => PG_ROWS[mk].forEach(r => { if (!GLOBAL_KEYS[r.k]) applyOneRow(r, PG_TUNE[mk]) }))
+  /* 2026-12-09：可视化装修编辑已移除。不再套用用户逐页保存的尺寸参数（HTUNE/MVTUNE/ATUNE/LBTUNE/PG_TUNE），
+   * 全站版式统一走 CSS 默认值一套。仅保留布局必需的比例联动与精确铺满计算。 */
   followRatios()
   applyLayoutVars()
 }
@@ -7965,7 +7989,7 @@ const applyHomeTune = applyTune    // 兼容旧调用名
  * --fit-scale：视口比基准宽窄时整页 zoom 的比例（= 视口宽 / 基准宽，下限 0.5）；宽屏恒为 1，
  *   内容居中在 --design-w 里。用 zoom 而非 transform：不给 fixed 元素造包含块，导航/弹窗位置不受影响。
  * 老浏览器不认 zoom 就自动忽略，退回「按视口自己重排」的常规表现，不会坏。 */
-function fitDesignW() { const v = parseInt(PREF('designw'), 10); return (v >= 1200 && v <= 2560) ? v : 1820 }
+function fitDesignW() { const v = parseInt(PREF('designw'), 10); return (v >= 1200 && v <= 3200) ? v : 0 }   // 内容最大宽度：0 = 完全铺满
 /* 字体大小 / 界面缩放倍率（设置 → 外观，2026-10-15；2026-10-15 修「只在全屏生效」）
  * 站内字号绝大多数写死 px，单独改 font-size 不会级联到子元素 —— 所以复用的还是「整页 zoom」。
  *
@@ -7992,41 +8016,18 @@ function fitScreenW() {
   try { const s = (window.screen && window.screen.width) || 0; if (s > 0) return s } catch (_) {}
   return window.innerWidth || fitDesignW()
 }
+/* ---- 响应式铺满模式（2026-12-09）----
+ * 旧逻辑用整页 zoom 去适配任意比例：--fit-scale = 屏幕系数 × 字号倍率，
+ * 再反推逻辑宽 dwEff = 视口/s。结果是宽屏被锁在 1820px 居中留白、竖屏被钳到 0.5 又小又挤。
+ * 现在版式交给 flex/grid 按视口自动增减列（--design-w: 100%），内容铺满任意比例；
+ * zoom 只保留「用户主动字号倍率」这一层（--font-scale，默认 1 = 原尺寸），不掺任何屏幕/窗口系数。
+ * --fit-scale 恒 1，仅为兼容少数还没改过来的 calc(100vh / var(--fit-scale)) 而保留。
+ * 老浏览器不认 zoom 时自动忽略，退回纯响应式排版，不会坏。 */
 function applyFit() {
   try {
     const fz = fontScale()
-    const dw = fitDesignW()
     const st = document.documentElement.style
-    const w = window.innerWidth || dw
-    let s, dwEff
-    if (fitFollowWindow()) {
-      /* ---- 旧行为：逻辑宽固定 = dw/fz，缩放 = 视口宽/逻辑宽 ----
-       * 好处是窗口再窄也装得下同样多的卡片；代价是窗口一窄整页就缩小，字跟着变小。 */
-      dwEff = Math.max(600, Math.round(dw / fz))
-      s = w > 0 ? Math.max(0.35, Math.min(2.2, w / dwEff)) : fz
-    } else {
-      /* ---- 新行为：缩放 = 屏幕系数 K × 字体倍率 fz（都不含窗口宽）----
-       * K = 屏幕宽 / 基准宽 —— 只跟显示器有关，全屏 / 非全屏是同一个值，
-       *   所以设好字体后，全屏和非全屏的字号**完全一样**，不再随窗口变。
-       *   全屏时 w = 屏幕宽 → 逻辑宽 = w/s = dw/fz，和旧行为下的全屏一模一样，之前调好的倍率不用重调。
-       * 逻辑宽 = 视口宽 / s：视觉宽恒等于视口宽 —— 仍然填满、永不横向溢出。
-       * 非全屏时字和全屏一样大，代价是一屏装得更少（窗口窄 → 逻辑宽窄 → 列数少），这正是放大字号的自然结果。 */
-      let K = fitScreenW() / dw
-      if (!isFinite(K) || K <= 0) K = 1
-      K = Math.max(0.6, Math.min(1.8, K))       // 超宽屏别放得离谱，超小屏别缩到看不见
-      s = Math.max(0.35, Math.min(2.2, fz * K))
-      /* 逻辑宽下限 1000：窗口被拖得极窄时（比如 800 宽），w/s 会小到让宽屏版式挤成一团。
-       * 这时退一步让整页缩小（字号略小于全屏），优先保证版面不散架。
-       * 常规非全屏（≈1100 以上）不会触及这个下限，字号仍然和全屏一致。 */
-      const raw = Math.round(w / s)
-      if (raw < 1000) { dwEff = 1000; s = Math.max(0.35, Math.min(2.2, w / 1000)) }
-      else dwEff = raw
-    }
-    st.setProperty('--design-w', dwEff + 'px')
-    st.setProperty('--fit-scale', String(Math.round(s * 10000) / 10000))
-    /* --font-scale：只表示「用户要放大多少」（不掺窗口自适应）。
-     * fixed 浮层（右键菜单）自己反向补偿了 zoom，不会跟着页面一起放大 ——
-     * 它单独读这个变量把字号/宽度补回来，否则界面放大到 135% 时菜单还是原始小字，很割裂。 */
+    st.setProperty('--fit-scale', '1')
     st.setProperty('--font-scale', String(Math.round(fz * 10000) / 10000))
   } catch (_) {}
 }
@@ -8067,17 +8068,19 @@ window.addEventListener('resize', applyFit)
 window.addEventListener('orientationchange', applyFit)
 applyFit()
 try { PREFS_READY.then(() => applyFit()) } catch (_) {}   // 服务端偏好回来后再算一次（那边可能改过基准宽/开关）
-/* 统一各页宽度：清掉各页装修里单独调过的 *-maxw（回落到 :root 的 --design-w），再刷新 */
+/* 内容最大宽度：0/空 = 完全铺满（默认）；>0 = 给超宽屏设一个宽度上限，居中。
+   同时清掉各页装修里单独调过的 *-maxw（响应式统一由 --design-w 控制），再刷新。 */
 window.unifyPageWidth = function (px) {
-  const dw = Math.max(1200, Math.min(2560, parseInt(px, 10) || 1820))
+  const n = parseInt(px, 10)
+  const dw = (isFinite(n) && n > 0) ? Math.max(1200, Math.min(3200, n)) : 0
   try {
-    setPref('designw', String(dw))
+    setPref('designw', dw ? String(dw) : '')
     const purge = t => { if (t) Object.keys(t).forEach(k => { if (k.slice(-5) === '-maxw') delete t[k] }) }
     purge(HTUNE); purge(MVTUNE); purge(ATUNE); purge(LBTUNE)
     Object.keys(PG_TUNE).forEach(m => purge(PG_TUNE[m]))
     try { htSave() } catch (_) {}          // 清完写回 localStorage + 项目配置（换浏览器也在）
     const st = document.documentElement.style
-    st.setProperty('--design-w', dw + 'px')
+    st.setProperty('--design-w', dw ? ('min(100%, ' + dw + 'px)') : '100%')
     ;['--mv-maxw', '--ac-maxw', '--lb-maxw', '--al-maxw', '--rk-maxw', '--sr-maxw', '--sp-maxw', '--ad-maxw', '--home-maxw']
       .forEach(k => st.removeProperty(k))
   } catch (_) {}
@@ -8140,19 +8143,12 @@ function editModeOf() {            // 当前页能编辑什么；设置里关掉
   if (h === '#/add') return 'add'
   return null
 }
+/* 2026-12-09：可视化装修编辑已整体移除（产品瘦身：版式固化，不再提供逐页装修）。
+ * 保留此函数名空转，兼容其它地方对它的调用；按钮永久隐藏，不再注入任何「✎ 编辑」入口。 */
 function updateHomeEditBtn() {
-  const b = document.getElementById('homeEditBtn'), p = document.getElementById('homeTunePanel')
-  if (!b) return
-  const m = editModeOf()
-  if (m !== EDIT_MODE) {
-    if (p) p.classList.remove('open')   // 换页就收起面板，避免两页参数串味
-    const t = document.getElementById('htTitle')   // 面板收起时也把标题换过来，别残留上一页的名字
-    if (t) t.textContent = EDIT_TITLE[m] || '可视化编辑'
-  }
-  EDIT_MODE = m
-  b.style.display = m ? '' : 'none'
-  b.dataset.mode = m || ''                          // 模式烙在按钮上：点击时直接用，不靠点击瞬间的 hash 再猜
-  if (m) b.innerHTML = EDIT_BTN[m] || '✎ 编辑'
+  const b = document.getElementById('homeEditBtn')
+  if (b) b.style.display = 'none'
+  EDIT_MODE = null
 }
 window.htSet = function (k, v, unit) {
   const store = GLOBAL_KEYS[k] ? HTUNE : tuneStore()
@@ -11068,32 +11064,91 @@ function overlayOpen() {
     return el && el.classList.contains('open')
   })
 }
-document.addEventListener('keydown', e => {
-  if (e.key !== 'Escape') return
-  try { if (PLAYER && PLAYER.embed) return   // 内嵌播放器优先：先收起播放器，别直接跳走
-  } catch (_) {}
-  if (overlayOpen()) {
-    /* 影片详情弹层 / 装修台有自己的 Esc 处理，这里补上没人管的几个 */
+
+/* ================= 统一层级返回（2026-12-09）=================
+ * 目标：任何「返回」动作都严格按层级退，而不是一步跳回主页。
+ * 层级：主页 → 影片库/列表 → 详情页 → 播放弹层。
+ * 规则：最上层是弹层（播放器 / 刮削 / 灯箱 / 批量 / 裁剪）→ 先关弹层；
+ *        没有弹层 → 退到浏览器上一页；再没有 → 回主页。
+ * 收口：左上返回键、Esc、⌘←/Ctrl← 全部走这里，行为一致。 */
+function jpCloseTopOverlay() {
+  try {
     const lb = document.getElementById('acLightbox')
-    if (lb && lb.classList.contains('open')) { lb.classList.remove('open'); return }
+    if (lb && lb.classList.contains('open')) { lb.classList.remove('open'); return true }
     const bm = document.getElementById('bulkModal')
-    if (bm && bm.classList.contains('open')) { window.closeBulkModal(); return }
+    if (bm && bm.classList.contains('open')) { window.closeBulkModal && window.closeBulkModal(); return true }
     const am = document.querySelector('.ac-modal.open')
     if (am) {
-      /* 裁剪弹层有自己的收尾（清临时状态），优先走它 */
-      if (am.id === 'cropModal' && typeof cropClose === 'function') { cropClose(); return }
+      if (am.id === 'cropModal' && typeof cropClose === 'function') { cropClose(); return true }
       am.classList.remove('open')
       try { lockScroll(ROUTE_OVERLAY) } catch (_) {}
+      return true
+    }
+    const mm = document.getElementById('modalMask')
+    if (mm && mm.classList.contains('open')) { closeModal(); return true }   // 播放弹层
+  } catch (_) {}
+  return false
+}
+window.jpBack = function () {
+  /* 内嵌播放器（详情页大图内播放）优先收起，而不是把整页退掉 */
+  try {
+    if (typeof PLAYER !== 'undefined' && PLAYER && PLAYER.embed) {
+      if (typeof PLAYER.onClose === 'function') PLAYER.onClose()
+      else if (typeof unmountPlayer === 'function') unmountPlayer()
       return
     }
-    return
-  }
+  } catch (_) {}
+  if (jpCloseTopOverlay()) return          // 还有弹层：关它，到此为止
+  try { if (history.length > 1) { history.back(); return } } catch (_) {}
+  location.hash = '#/'                      // 真没上一页（直接开链接进来的）→ 回主页
+}
+
+/* ---- 播放弹层的「历史哨兵」：让浏览器自带后退按钮也遵守层级 ----
+ * 问题：播放器是 overlay 不是路由，浏览器后退会直接退回上一个页面（跳过「先关播放器」）。
+ * 做法：打开播放弹层时 pushState 压一层同 URL 的哨兵；浏览器后退落在哨兵上 → popstate
+ *        触发时先关播放器（不跳页）；用户主动关（✕/Esc）→ 弹掉哨兵，历史保持干净。
+ * 同 URL 的 pushState 不触发 hashchange，与现有路由零冲突。 */
+let _jpGuard = false      // 是否已压入哨兵
+let _jpSuppress = false   // 我们自己 history.back() 时，抑制 popstate 的二次处理
+let _jpFromPop = false    // 正在响应浏览器后退（此时关弹层不要再动 history）
+function jpGuardPush() {
+  if (_jpGuard) return
+  try { history.pushState({ jpOverlay: 1 }, ''); _jpGuard = true } catch (_) { _jpGuard = false }
+}
+function jpGuardDrop() {
+  if (!_jpGuard) return
+  _jpGuard = false
+  _jpSuppress = true
+  try { history.back() } catch (_) { _jpSuppress = false }
+}
+window.addEventListener('popstate', function () {
+  if (_jpSuppress) { _jpSuppress = false; return }   // 我们自己退的哨兵，忽略
+  if (!_jpGuard) return                              // 没有哨兵：普通页面后退，交给 hashchange
+  _jpGuard = false
+  _jpFromPop = true
+  try {
+    /* 关掉最上层弹层（含播放器）。先收内嵌播放器，再关 modalMask。 */
+    if (typeof PLAYER !== 'undefined' && PLAYER && PLAYER.embed) {
+      if (typeof PLAYER.onClose === 'function') PLAYER.onClose()
+      else if (typeof unmountPlayer === 'function') unmountPlayer()
+    } else {
+      jpCloseTopOverlay()
+    }
+  } catch (_) {}
+  _jpFromPop = false
+})
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return
   /* 输入框里按 Esc 只失焦，不要把整页退掉 —— 订阅表单/备注填到一半按一下就全没了 */
   const et = e.target
   if (et && (et.tagName === 'INPUT' || et.tagName === 'TEXTAREA' || et.tagName === 'SELECT' || et.isContentEditable)) {
     try { et.blur() } catch (_) {}
     return
   }
+  /* 其余一律交给统一层级返回：有弹层关弹层，没弹层退上一页，都没有才回主页。
+     （旧逻辑是「有子页面就直接 location.hash='#/' 回主页」——不严格，从详情页按 Esc 会一步跳回首页） */
+  if (typeof window.jpBack === 'function') { window.jpBack(); return }
+  if (overlayOpen()) return
   if (spPage.classList.contains('open') || addPageEl.classList.contains('open') || acPage.classList.contains('open') ||
       listPage.classList.contains('open') || moviePage.classList.contains('open')) location.hash = '#/'
 })
@@ -18852,9 +18907,13 @@ let heroRestore = null   // 关闭播放器后恢复弹层头图
 function setModalOpen() {
   const mm = document.getElementById('modalMask')
   try { clearTimeout(mm.__byeT) } catch (_) {}   // 上一次退场动画还没播完就重开：先掐掉定时回调，别让它把新弹层关掉
+  const wasOpen = mm.classList.contains('open')
   mm.classList.remove('bye')
   mm.classList.add('open')
   lockScroll(true)
+  /* 播放弹层压一层历史哨兵：浏览器后退先关播放器，而不是直接退页面。
+     同 URL pushState 不触发 hashchange，路由不受影响。只在「从关到开」时压一次。 */
+  if (!wasOpen && typeof jpGuardPush === 'function') { try { jpGuardPush() } catch (_) {} }
 }
 function heroTpl(bgStyle, title) {
   return `<div class="bg" style="background:${bgStyle}"></div><div class="shade"></div>
@@ -18890,11 +18949,13 @@ function renderLibHero(x) {
   document.getElementById('mHero').innerHTML = heroTpl(bg, x.title)
 }
 
-/* ================= 播放器 v2：自绘控制条 + 手势 + 续播 + 外挂字幕 =================
+/* ================= 播放器 v3：Jellyfin/Emby 版式 OSD + 手势 + 续播 =================
  * 进度每 5 秒回报一次 → 服务端 watch.json，下次打开自动跳到上次位置；卡片上的进度条也读它。
- * 控制条：播放/下一部/时间/音量 · 倍速菜单 / 字幕菜单 / A-B 循环 / 截图 / 画中画 / 标记已看 / 全屏。
- * 手势：点击=暂停(桌面)或呼出控制条(触屏) · 双击左/中/右=±10s/全屏 · 长按=3 倍速 · 横滑=快进退 · 左竖滑=亮度 · 右竖滑=音量。
- * 快捷键：← → 快退快进 10s · 空格 播放暂停 · ↑ ↓ 音量 · 0-9 百分比跳转 · F 全屏 · M 静音 · N 下一部 · P 画中画 · S 截图 · A-B 循环。 */
+ * OSD（2026-12-09 重排）：顶栏「← 返回 + 影片标题」；底栏第一行「当前时间 ── 进度 ── 总时长」；
+ *   底栏第二行圆形图标键：⏪10 / ⏯ / ⏩10 / ⏭ ＋ 音量 / 画质 / 倍速 / 截图 / 外接 / 全屏。
+ * 手势：点击=显隐控制条 · 双击左/中/右=±10s/全屏 · 长按=3 倍速 · 横滑=快进退 · 左竖滑=亮度 · 右竖滑=音量。
+ * 快捷键：← → 快退快进 10s · 空格 播放暂停 · ↑ ↓ 音量 · 0-9 百分比跳转 · F 全屏 · M 静音 · N 下一部 · S 截图。
+ * 画中画按用户 2026-10-10 的要求整体移除，不再提供任何 PiP 入口。 */
 const fmtClock = s => {
   s = Math.max(0, Math.floor(s || 0))
   const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), ss = s % 60
@@ -18963,7 +19024,24 @@ const PICONS = {
   check: '<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12.6 9.4 17.5 19.5 6.9"/></svg>',
   ab: '<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17 7.4 7l3.4 10M5.2 13.6h4.4"/><path d="M13.2 7h3.1a2.6 2.6 0 0 1 0 5.2h-3.1zM13.2 12.2h3.5a2.9 2.9 0 0 1 0 5.8h-3.5z"/></svg>',
   more: '<svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor"><circle cx="5.4" cy="12" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="18.6" cy="12" r="1.9"/></svg>',
-  speed: '<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4.6 17.5a8.6 8.6 0 1 1 14.8 0"/><path d="M12 13.4 16 9.2"/></svg>'
+  speed: '<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4.6 17.5a8.6 8.6 0 1 1 14.8 0"/><path d="M12 13.4 16 9.2"/></svg>',
+  /* 播放器返回键（左上角，原来是右上角 ✕）：箭头比 ✕ 更能表达「退回上一层级」 */
+  back: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.6 5 7.6 12l7 7"/></svg>',
+  /* ±10 秒：Material replay_10 / forward_10 造型 —— 断口圆环 + 三角箭头 + 圈内数字。
+   * 环：r=7 周长 43.98，dash 36.65(300°) + gap 7.33(60°)，rotate(-30) 让断口落在右上；
+   *     用 butt 端帽（round 会把两端各吃掉 ~9°，断口挤没了就成了一整个圆圈）。
+   * 箭头：贴在环的终点 (12,5.5) 上、切线方向朝右，实心三角，和环端自然接头。
+   * 后退版整组水平镜像（环的走向和箭头一起翻），数字「10」放在镜像组外才不会跟着反。 */
+  fwd10: '<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">'
+    + '<circle cx="12" cy="12.5" r="7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="butt" stroke-dasharray="36.65 7.33" transform="rotate(-30 12 12.5)"/>'
+    + '<path d="M10.6 3.5 14.6 5.5 10.6 7.5z" fill="currentColor"/>'
+    + '<text x="12" y="15.4" font-size="8" font-weight="700" text-anchor="middle" fill="currentColor" font-family="system-ui,-apple-system,sans-serif">10</text></svg>',
+  rew10: '<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">'
+    + '<g transform="translate(24,0) scale(-1,1)">'
+    + '<circle cx="12" cy="12.5" r="7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="butt" stroke-dasharray="36.65 7.33" transform="rotate(-30 12 12.5)"/>'
+    + '<path d="M10.6 3.5 14.6 5.5 10.6 7.5z" fill="currentColor"/>'
+    + '</g>'
+    + '<text x="12" y="15.4" font-size="8" font-weight="700" text-anchor="middle" fill="currentColor" font-family="system-ui,-apple-system,sans-serif">10</text></svg>'
 }
 /* video.play() 返回 Promise，被新加载（切画质/换片/换线路）打断时会 reject——
  * 这是预期内的中断，静默吞掉；其它失败（自动播放策略等）只记调试日志，不弹未处理错误 */
@@ -18975,6 +19053,22 @@ function safePlay(v) {
       if (!/abort|interrupt|NotAllowedError.*load/i.test(s)) console.debug('[player] play() 被拒绝：', s)
     })
   } catch (_) {}
+}
+/* 播放器顶栏标题：优先用详情页当前这部的「番号 · 标题」，
+ * 从首页/影片库卡片直接起播（弹层里没有详情页 DOM）时退回文件名。 */
+function playerTitle(k) {
+  const s = String(k || '')
+  try {
+    const t = document.querySelector('#moviePage .mv-title')
+    const c = document.querySelector('#moviePage .mv-code')
+    if (t) {
+      const title = (t.textContent || '').trim()
+      const code = c ? (c.textContent || '').trim() : ''
+      /* 只在这部确实是当前播放的片子时才用详情页标题（避免列表页残留 DOM 串台） */
+      if (title && (!code || s.indexOf(code) >= 0 || !s)) return code ? code + ' · ' + title : title
+    }
+  } catch (_) {}
+  return (s.replace(/^missav:/, '').split('/').pop() || '视频').replace(/\.[^.]+$/, '')
 }
 function mountPlayer(src, key, nextQueue, embedEl) {
   if (!src) return
@@ -18999,25 +19093,36 @@ function mountPlayer(src, key, nextQueue, embedEl) {
       <div class="vshade" id="vShade"></div>
       <div class="vbig" id="vBig">▶</div>
       <div class="vload" id="vLoad"><i></i></div>
+      <!-- OSD 顶栏：影片标题，随控制条一起显隐（不吃指针事件，点击照样落到手势层） -->
+      <div class="vosd-top" id="vTop"><div class="vtop-title" id="vTitle"></div></div>
+      <!-- 返回键固定在左上角：控制条隐藏时仍以 26% 透明度常驻，任何状态都关得掉 -->
+      <button class="vclose" id="vClose" title="${embedEl ? '收起播放器（Esc）' : '关闭播放器（Esc）'}" aria-label="返回">${PICONS.back}</button>
       <div class="vcc" id="vCC">
-        <div class="vprog" id="vProg">
-          <div class="vpr-track"><div class="vpr-buf" id="vBuf"></div><div class="vpr-play" id="vPlayed"></div></div>
-          <div class="vpr-dot" id="vDot"></div>
-          <div class="vpr-thumb" id="vThumb"></div>
-          <div class="vpr-tip" id="vTip">0:00</div>
+        <div class="vseek">
+          <span class="vtime vtime-cur" id="vTime">0:00</span>
+          <div class="vprog" id="vProg">
+            <div class="vpr-track"><div class="vpr-buf" id="vBuf"></div><div class="vpr-play" id="vPlayed"></div></div>
+            <div class="vpr-dot" id="vDot"></div>
+            <div class="vpr-thumb" id="vThumb"></div>
+            <div class="vpr-tip" id="vTip">0:00</div>
+          </div>
+          <span class="vtime vtime-dur" id="vTimeDur">0:00</span>
         </div>
         <div class="vctl">
-          <button class="vpbtn" id="vPlay" title="播放 / 暂停（空格）">${PICONS.pause}</button>
-          <button class="vpbtn" id="vIntro" title="跳过片头（片头结束点可在倍速菜单里记忆）" style="display:none">跳过片头 »</button>
-          <button class="vpbtn" id="vNextBtn" title="下一部 / 播放队列（N）" style="display:none">${PICONS.next}<span class="vbadge" id="vQBadge" style="display:none"></span></button>
-          <span class="vtime" id="vTime"><b>0:00</b> <span>/ 0:00</span></span>
-          <span class="vvol" id="vVol">
-            <button class="vpbtn" id="vMute" title="静音（M）">${PICONS.vol}</button>
-            <span class="vvol-slider"><input type="range" id="vVolR" min="0" max="1" step="0.01" value="${savedVol}"></span>
-          </span>
+          <div class="vctl-main">
+            <button class="vpbtn" id="vBack10" title="后退 10 秒（←）">${PICONS.rew10}</button>
+            <button class="vpbtn vpbtn-play" id="vPlay" title="播放 / 暂停（空格）">${PICONS.pause}</button>
+            <button class="vpbtn" id="vFwd10" title="前进 10 秒（→）">${PICONS.fwd10}</button>
+            <button class="vpbtn" id="vNextBtn" title="下一部 / 播放队列（N）" style="display:none">${PICONS.next}<span class="vbadge" id="vQBadge" style="display:none"></span></button>
+            <button class="vpbtn vpbtn-txt" id="vIntro" title="跳过片头（片头结束点可在倍速菜单里记忆）" style="display:none">跳过片头 »</button>
+          </div>
           <div class="vctl-right">
-            <button class="vpbtn" id="vLevelBtn" title="清晰度" style="display:none">画质</button>
-            <button class="vpbtn" id="vSpeedBtn" title="倍速（长按画面 3 倍速）">1x</button>
+            <span class="vvol" id="vVol">
+              <button class="vpbtn" id="vMute" title="静音（M）">${PICONS.vol}</button>
+              <span class="vvol-slider"><input type="range" id="vVolR" min="0" max="1" step="0.01" value="${savedVol}"></span>
+            </span>
+            <button class="vpbtn vpbtn-txt" id="vLevelBtn" title="清晰度" style="display:none">画质</button>
+            <button class="vpbtn vpbtn-txt" id="vSpeedBtn" title="倍速（长按画面 3 倍速）">1x</button>
             <span class="vsep" id="vSep1"></span>
             <button class="vpbtn" id="vShotBtn" title="截图保存 PNG（S）">${PICONS.shot}</button>
             <button class="vpbtn" id="vExtBtn" title="用外部播放器打开（设置里可选播放器）">${PICONS.ext}</button>
@@ -19027,12 +19132,13 @@ function mountPlayer(src, key, nextQueue, embedEl) {
       </div>
       <div class="vmenu" id="vMenu"></div>
       <div class="vtoast" id="vToast"></div>
-      <button class="vclose" id="vClose" title="${embedEl ? '收起播放器（Esc）' : '关闭播放器（Esc）'}">✕</button>
     </div>`
   const v = document.getElementById('mVideo')
   PLAYER = { key: k, rel: (key || ''), url: (src || ''), v, next: (nextQueue || []).slice(), sent: 0, done, toastT: null, idleT: null, holdT: null,
     ab: { a: null, b: null }, brightness: 1, subs: [], wtAcc: 0, lastTick: 0, pv: null,
     name: (k.split('/').pop() || 'video').replace(/\.[^.]+$/, '') }
+  /* OSD 顶栏标题（Jellyfin/Emby 播放器左上角那一行） */
+  try { const tt = document.getElementById('vTitle'); if (tt) tt.textContent = playerTitle(k) } catch (_) {}
   /* 在线源（hls:// 前缀，如 MissAV 中转流）：不走本地文件的预览缩略图/观影进度上报 */
   const isHls = /^hls:\/\//.test(src)
   if (isHls) PLAYER.online = true
@@ -19347,6 +19453,10 @@ function mountPlayer(src, key, nextQueue, embedEl) {
     playIcon(PLAYING)
   }
   document.getElementById('vIntro').onclick = () => { const it = (WATCHDB[k] && WATCHDB[k].intro) || 0; if (it > 3) { seekTo(it); playToast('已跳过片头', 1400) } }
+  /* ±10 秒：Jellyfin 播放器的主控组标配。双击画面左右半边是同一套动作，
+   * 这里是给鼠标/触屏一个看得见的入口（触屏上拖进度条很难精确到 10 秒）。 */
+  document.getElementById('vBack10').onclick = () => { seekTo((v.currentTime || 0) - 10); flashBig('−10s') }
+  document.getElementById('vFwd10').onclick = () => { seekTo((v.currentTime || 0) + 10); flashBig('+10s') }
   document.getElementById('vMute').onclick = () => { v.muted = !v.muted }
   document.getElementById('vVolR').oninput = e => { try { v.muted = false; v.volume = parseFloat(e.target.value) } catch (_) {} }
   document.getElementById('vSpeedBtn').onclick = () => openVMenu('speed')
@@ -19480,7 +19590,10 @@ function updatePlayerUI() {
   const played = document.getElementById('vPlayed'), dot = document.getElementById('vDot'), time = document.getElementById('vTime')
   if (played) played.style.width = pct + '%'
   if (dot) dot.style.left = pct + '%'
-  if (time) time.innerHTML = `<b>${fmtClock(t)}</b> <span>/ ${fmtClock(d)}</span>`
+  /* 2026-12-09：时间标签从「0:00 / 0:00」一坨改成夹住进度条的两个独立标签（Jellyfin 版式） */
+  if (time) time.textContent = fmtClock(t)
+  const durEl = document.getElementById('vTimeDur')
+  if (durEl) durEl.textContent = fmtClock(d)
 }
 function updateBufUI() {
   if (!PLAYER) return
@@ -20468,6 +20581,9 @@ function refreshWatchUI() {
  *   **弹层永远关不掉，播放器卡在屏幕上**。
  *   现在把「关界面」提到最前面，清理全部包 try/catch，最后再补一个兜底 forceClosePlayer。 */
 function closeModal(instant) {
+  /* 用户主动关（✕/Esc/点遮罩）→ 弹掉历史哨兵，保持历史干净；
+     若是浏览器后退触发的（_jpFromPop），那层历史已经被后退消耗掉，不能再 back（否则会多退一页）。 */
+  if (!_jpFromPop && typeof jpGuardDrop === 'function') { try { jpGuardDrop() } catch (_) {} }
   /* —— 第零步（2026-10-17）：弹层退场动画。挂 .bye（170ms 淡出缩小）后再摘 open ——
    * instant=true（路由切换）或系统减弱动态时跳过，直接摘（路由后面紧跟新页进场，不能叠 170ms 遮罩）。 */
   const mm0 = document.getElementById('modalMask')
@@ -21870,6 +21986,8 @@ setTimeout(window.__bootHeavy, _bootHeavyDelay)
     return location.pathname + '?st=1' + hash
   }
   function openStudio(forced) {
+    /* 2026-12-09：可视化装修编辑已整体移除，任何入口都不再打开装修台。 */
+    return
     S.mode = forced || (typeof editModeOf === 'function' && editModeOf()) || 'home'
     if (!forced && S.mode === 'home' && location.hash && location.hash !== '#/' && location.hash !== '#') {
       console.warn('[studio] 模式回落到 home，hash=', location.hash, 'btn.dataset.mode=', btn.dataset.mode)   // 诊断用：正常永远不会触发
@@ -22488,10 +22606,7 @@ setTimeout(window.__bootHeavy, _bootHeavyDelay)
           }).catch(function () {})
         } catch (e) {}
       }, 900)
-    }],
-    /* 窗口变窄时跟着缩小整页（默认关 = 字号全屏/非全屏一致）。
-       改完立刻重算版式：applyFit 会按新分支重设 --design-w 与 --fit-scale。 */
-    ['optFitShrink', 'fitshrink', function () { if (typeof applyFit === 'function') applyFit() }]
+    }]
   ]
   function sync() {
     if (typeof PREF !== 'function') return
@@ -22507,7 +22622,7 @@ setTimeout(window.__bootHeavy, _bootHeavyDelay)
     if (typeof PREF !== 'function') return
     document.body.classList.remove('no-cardfx')
     document.body.classList.toggle('privacy', PREF('privacy') === '1')
-    document.body.classList.toggle('no-editbtn', PREF('editbtn') === '0')
+    document.body.classList.add('no-editbtn')   // 2026-12-09：装修编辑移除，每行装修控件恒隐藏
   }
   SW.forEach(function (t) {
     var el = document.getElementById(t[0]); if (!el) return
@@ -22810,6 +22925,8 @@ window.setAutoDlMax = async function () {
     var nav = document.getElementById('nav');
     if (nav && nav.firstChild) nav.insertBefore(btn, nav.firstChild);
     btn.addEventListener('click', function () {
+      /* 统一层级返回：有弹层先关弹层，再退上一页（旧写法直接 history.back → 播放页会一步跳过详情页） */
+      if (typeof window.jpBack === 'function') { window.jpBack(); return }
       try { if (history.length > 1) { history.back(); return } } catch (_) {}
       location.hash = '#/';
     });
@@ -22833,8 +22950,12 @@ window.setAutoDlMax = async function () {
     setInterval(__askDockIcon, 3000);  // 在原生设置面板里改了，网页这边也跟着变
   }
 
-  /* 键盘也能后退（配合 title 里写的提示） */
-  function goBack() { try { if (history.length > 1) { history.back(); return } } catch (_) {} location.hash = '#/'; }
+  /* 键盘也能后退（配合 title 里写的提示）：走统一层级返回 */
+  function goBack() {
+    if (typeof window.jpBack === 'function') { window.jpBack(); return }
+    try { if (history.length > 1) { history.back(); return } } catch (_) {}
+    location.hash = '#/';
+  }
   document.addEventListener('keydown', function (e) {
     if (!btn || btn.style.display === 'none') return;
     var typing = /^(INPUT|TEXTAREA|SELECT)$/.test((e.target && e.target.tagName) || '');
@@ -26583,7 +26704,7 @@ html.softfs-open footer { display: none !important; }
       .ctx-menu {
         position: fixed; z-index: 99999; padding: calc(6px * var(--font-scale, 1));
         min-width: calc(208px * var(--font-scale, 1)); max-width: calc(300px * var(--font-scale, 1));
-        border-radius: calc(14px * var(--font-scale, 1)); zoom: calc(1 / var(--fit-scale, 1));
+        border-radius: calc(14px * var(--font-scale, 1)); zoom: calc(1 / var(--font-scale, 1));
         background: linear-gradient(145deg, rgba(32,32,41,.96), rgba(19,19,26,.96));
         border: 1px solid rgba(255,255,255,.1);
         box-shadow: 0 20px 50px -14px rgba(0,0,0,.8), 0 0 0 1px rgba(124,92,255,.1);
@@ -29672,22 +29793,29 @@ html.softfs-open footer { display: none !important; }
   /* 「主页编辑」浮钮不受任何播放器层覆盖，播放时直接收起来 */
   body:has(#vWrap) .home-edit-btn { display: none !important; }
 
-  /* 12.3 控制条：只留高频按钮，其余进「⋯」（原样会在 390px 里横滚） */
-  .vcc { padding: 44px 10px calc(10px + env(safe-area-inset-bottom, 0px)) !important; }
-  .vprog { height: 26px !important; }
-  .vprog .vpr-track { height: 5px !important; }
+  /* 12.3 控制条（2026-12-09 按新 OSD 版式重算间距）
+     手机竖屏：进度条左「当前」右「总时长」各留 40px，中间轨道还剩 ~230px，够拖；
+     按钮行只留高频键，⏪10/⏩10 保留（比拖进度条准），音量交给实体键。 */
+  .vcc { padding: 44px 10px calc(8px + env(safe-area-inset-bottom, 0px)) !important; }
+  .vseek { gap: 6px !important; }
+  .vprog { height: 28px !important; }
+  .vprog .vpr-track { height: 4px !important; }
   .vprog .vpr-dot { transform: translate(-50%, -50%) scale(1) !important; }
-  .vctl { gap: 2px !important; margin-top: 4px !important; }
-  .vpbtn { min-width: 40px !important; height: 40px !important; padding: 0 8px !important; }
-  .vtime { font-size: 12px !important; padding: 0 4px !important; }
+  .vctl { gap: 0 !important; margin-top: 0 !important; }
+  .vctl-main, .vctl-right { gap: 0 !important; }
+  .vpbtn { min-width: 42px !important; height: 42px !important; padding: 0 !important; }
+  .vpbtn-play { width: 50px !important; height: 50px !important; }
+  .vpbtn-txt { padding: 0 9px !important; font-size: 12px !important; }
+  .vtime { font-size: 11px !important; min-width: 38px !important; padding: 0 !important; }
   .vvol { display: none !important; }        /* 音量交给系统实体键，常驻滑条要吃掉 126px */
   .vsep { display: none !important; }
-  #vAbBtn, #vShotBtn, #vPipBtn, #vMark, #vSubBtn, #vLevelBtn { display: none !important; }
+  #vAbBtn, #vPipBtn, #vMark, #vSubBtn, #vShotBtn, #vExtBtn { display: none !important; }
   #vpMore { display: inline-flex !important; }
-  .vmenu { bottom: 142px !important; right: 10px !important; min-width: 172px !important; max-height: 60vh !important; }
+  .vmenu { bottom: 118px !important; right: 10px !important; min-width: 172px !important; max-height: 60vh !important; }
   .vmenu button { padding: 11px 12px !important; }
   /* 弹层模式原本唯一的关闭按钮会被播放器盖住 → 保证全屏时有关闭出口 */
-  .vwrap .vclose { display: flex !important; top: calc(10px + env(safe-area-inset-top, 0px)) !important; right: 12px !important; width: 38px !important; height: 38px !important; }
+  .vwrap .vclose { display: flex !important; top: calc(10px + env(safe-area-inset-top, 0px)) !important; left: 10px !important; width: 40px !important; height: 40px !important; }
+  .vosd-top { padding-left: 58px !important; }
   /* 横屏时控制条别占掉半个屏幕 */
   @media (orientation: landscape) {
     .vcc { padding: 28px 16px calc(8px + env(safe-area-inset-bottom, 0px)) !important; }
