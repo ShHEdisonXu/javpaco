@@ -96,7 +96,7 @@ const UI_ROOT = __dirname
 /* 应用版本号（语义化，不带 v 前缀）：设置 → 关于 显示的那个，也是「检查更新」比对的基准。
  * ⚠ 发版时三处一起改：这里、index.html 关于页写死的 v0.5.2、mac-app/build.sh 的 CFBundleShortVersionString。
  * JP_APP_VERSION 是将来给原生壳（Mac/Win）注入真实版本留的口子，注入后这里自动退让。 */
-const APP_VERSION = String(process.env.JP_APP_VERSION || '0.5.4').replace(/^v/i, '').trim()
+const APP_VERSION = String(process.env.JP_APP_VERSION || '0.5.5').replace(/^v/i, '').trim()
 
 /* 容器里实际挂进来的目录（读 /proc/self/mountinfo）。容器是隔离的：只看得见挂载进来的目录，
  * 本机路径（如 /Users/xxx/...）在容器内根本不存在。用于「导入视频整理」的报错提示与前端展示。 */
