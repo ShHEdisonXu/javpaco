@@ -12283,7 +12283,13 @@ window.w115WatchPage = function (code) {
  *   relPath=web://<番号>    → 虚拟路径，前端再兜一层（离线入库的条目就是 relVideo:'' → web://） */
 function hasLocalVideo(x) {
   if (!x || x.virtual) return false
-  const rp = String(x.relPath || '')
+  /* relVideo 缺失时退到 files[]（2026-12-09 实测）：服务端同番号合并偶尔把顶层 relVideo 并空
+   * （离线缓存条目 scraped:true 胜出为代表，它的 relVideo 是 null），路径只留在 files[] 里。
+   * 只认 relPath 会把这情形误判成「在线资料（无本地视频）」，而卡片角标那套 hasLocal（8725 行）
+   * 是认 files 的 —— 于是同一部片，列表角标说"本地有"、详情页说"没有"，用户看着就是"打不开"。
+   * 两侧口径统一：relVideo 或任一 files[].relVideo 里有本地路径，就算有。 */
+  const fromFiles = ((x.files || []).map(f => f && f.relVideo).filter(Boolean)[0]) || ''
+  const rp = String(x.relPath || fromFiles || '')
   return !!rp && !/^web:\/\//i.test(rp)
 }
 /* ================= 来源 logo（详情页「文件」行 / 影片文件 / 版本选择器共用） =================

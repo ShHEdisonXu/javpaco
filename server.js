@@ -10855,6 +10855,16 @@ function mergeCodeGroup(list) {
   }
   if (!(g.relSamples || []).length) { const v = list.find(x => (x.relSamples || []).length); if (v) g.relSamples = v.relSamples }
   if (!(g.webSamples || []).length) { const v = list.find(x => (x.webSamples || []).length); if (v) g.webSamples = v.webSamples }
+  /* ⚠ relVideo 也必须回填（2026-12-09 实测）：代表条目取「已刮削里体积最大的」，而离线缓存条目
+   * scraped:true、size:0、relVideo:null —— 同番号的本地文件条目一旦没被标 scraped，就会被并掉，
+   * 路径只剩 files[] 里有，顶层 relVideo 却是空。详情页只认顶层 relVideo，于是显示
+   * 「在线资料（无本地视频）」、播放入口指向 web://<番号>。重启一次就全库复发
+   * （实测 138 个本地番号里 87 个中招，占 63%）。补回填 + 清掉 cachedOnly/virtual 标记，
+   * 否则前端仍按「无本地视频」渲染。 */
+  if (!g.relVideo) {
+    const v = list.find(x => x.relVideo)
+    if (v) { g.relVideo = v.relVideo; delete g.cachedOnly; delete g.virtual }
+  }
   const seen = new Set(); const tags = []
   for (const x of list) for (const t of (x.tags || [])) if (!seen.has(t)) { seen.add(t); tags.push(t) }
   g.tags = tags
