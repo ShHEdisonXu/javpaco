@@ -3,6 +3,11 @@
   "private": true,
   "version": "0.5.3",
   "description": "JAVPACO 迷你媒体服务（含 mdc-ng 规则引擎依赖）",
+  "scripts": {
+    "test": "node --test test/mdcng.test.js",
+    "guard": "node scripts/guard.js",
+    "check": "npm run guard && npm test"
+  },
   "dependencies": {
     "jpeg-js": "^0.4.4",
     "js-yaml": "^4.1.0",
