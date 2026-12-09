@@ -5165,6 +5165,15 @@ let PAY_GZ = { key: '', buf: null }
 function recomputeMediaRoot() {
   if (!NATIVE) return
   const roots = LIBS.map(String)
+  /* 命令行启动（文档写的 `node server.js <媒体目录> <端口>`）时 LIBS 为空：
+   * resolveMediaRoot() 明明已经从 argv[2] 取到了目录，但这里没库可算共同祖先，
+   * 就把 MEDIA_ROOT 打回 '/'（Win 是 C:\）—— 用户看到「媒体目录 /、扫到 0 部」，
+   * 是 Mac/Win 版第一步就踩的坑（2026-12-09 实测）。把命令行目录也纳入基准。 */
+  if (!roots.length && process.argv[2]) {
+    const argRoot = path.resolve(process.argv[2])
+    if (fs.existsSync(argRoot)) roots.push(argRoot)
+    else console.log('[media] 命令行媒体目录不存在：' + argRoot)
+  }
   /* DATA.root 来自 scan-result.json，同样要过形态校验：脏基准一旦混进来，
    * 运行时的 MEDIA_ROOT 会被悄悄带偏（表格里所有 relVideo 解码错位），而且全程无日志。 */
   const dr = saneRoot(DATA && DATA.root)
