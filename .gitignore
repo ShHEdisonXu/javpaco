@@ -30,10 +30,11 @@ shot-*.png
 *.bak-cloud
 
 # ---- 仓库卫生：样例/种子数据 ----
-# sample-cache/ 完整版 118 部 / 117MB **全部入库**（2026-10-01 用户要求「118 部全放回去」）：
-# 曾用白名单只留 30 部，现恢复完整包 —— Dockerfile 有 `COPY sample-cache`，
-# 源路径不存在时 docker 会直接构建失败（2026-10-01 云端 CI 就卡在这），
-# 内容为空或裁剪都会让「没挂媒体时也能看到内容」的演示体验变差。
-# 注意：单文件最大 ~1.2MB，远低于 GitHub 100MB 硬限；全仓库约 +117MB。
+# sample-cache/（118 部 / 117MB，第三方影片封面 + 元数据）**自 v0.5.4 起不入库、不进镜像**：
+# 它是具体 AV 作品的封面与元数据，随公开仓库 / DockerHub 镜像分发同时撞 GitHub AUP 与 DMCA，
+# 也不该由本项目替用户分发。顺带：仓库瘦 117MB，`docker build` 不再依赖这个目录存在。
+# 需要演示数据的人自备种子包，用 JP_SEED_DIR 指过去（见 README「示例数据」）。
+# ⚠ 历史 commit 里仍有旧快照；要彻底清除需 git filter-repo 重写历史（会改所有 hash），另行处理。
+sample-cache/
 # 女优名册 16MB；不入库，运行时缺失时由 server.js 优雅降级（见 ROSTER 缺失守卫）
 actresses.json

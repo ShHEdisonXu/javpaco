@@ -21,6 +21,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # arm64 构建要靠模拟：x86 的 runner 上跑 arm64 的 apk/npm 步骤需要 QEMU
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -55,8 +61,9 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          # NAS 是 x86_64，先发 amd64；确认 arm64 需求后再加
-          platforms: linux/amd64
+          # NAS 主力是 x86_64，但 Apple 芯片 Mac / 树莓派 / 部分 NAS（ARM）要 arm64。
+          # 两个架构推同一个 tag，拉取时 docker 自动选匹配的那个（manifest list）。
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

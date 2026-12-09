@@ -5373,7 +5373,7 @@ setTimeout(function () { try { window.__jpBootFlush() } catch (_) {} }, 9000)
         <div class="sp-card">
           <div class="sp-row"><div class="l">JAVぱこ</div></div>
           <div class="sp-row">
-            <div class="l">版本<small id="aboutVer">v0.5.3</small></div>
+            <div class="l">版本<small id="aboutVer">v0.5.4</small></div>
             <button class="lib-btn" id="updBtn" onclick="checkUpdate(this)"
               title="去 GitHub 看一眼有没有新版本。只提示、不自动下载——装不装由你决定">⟳ 检查更新</button>
             <button class="lib-btn" id="bnPreviewBtn" style="margin-left:10px" onclick="bnAgain(this)"
@@ -18399,7 +18399,7 @@ function updRender (j) {
   if (!row || !box) return
   if (!j) { row.style.display = 'none'; return }
   const ver = document.getElementById('aboutVer')
-  if (ver) ver.textContent = 'v' + (j.current || '0.5.3')
+  if (ver) ver.textContent = 'v' + (j.current || '0.5.4')
   if (!j.ok) {
     /* 失败要给「下一步怎么办」而不是只丢一句网络错误：国内直连 GitHub 基本不通，
      * 所以默认给一个镜像入口，原站留作对照；hint 由服务端按「有没有配代理」分岔。 */

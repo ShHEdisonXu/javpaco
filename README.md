@@ -36,7 +36,7 @@ docker run -d --name javpaco -p 8090:8090 \
 
 | 容器内路径 | 是什么 | 该怎么做 |
 |---|---|---|
-| `/app` | 程序根目录：`index.html` / `server.js` / `sw.js` / `rules/` / `covers/` / `name-map.json` / `rankings.json` / `tags-zh.json` / `sample-cache/` + `node_modules/`（`npm ci` 构建期装好） | 用官方镜像时**不要挂载**（会盖掉内置文件）；只有源码运行才 `-v .:/app` |
+| `/app` | 程序根目录：`index.html` / `server.js` / `sw.js` / `rules/` / `covers/` / `name-map.json` / `rankings.json` / `tags-zh.json` + `node_modules/`（`npm ci` 构建期装好） | 用官方镜像时**不要挂载**（会盖掉内置文件）；只有源码运行才 `-v .:/app` |
 | `/media` | **媒体库挂载点**（容器启动命令 `node server.js /media 8090`） | 挂你的影片文件夹，**读写**（「导入视频整理」要原地改名/建目录）。可挂父目录，子文件夹启动后在 设置 → 媒体库 里逐个添加 |
 | `/app/cache` | **离线数据挂载点**（`ENV JP_CACHE=/app/cache`，`VOLUME` 声明）。server.js 会自动在它下面建 `cache/` 子目录 | **强烈建议挂**：刮削成果、头像、设置备份都在这，升级镜像/重建容器/换机器都不丢；新机器把同一个文件夹挂到 `/app/cache` 就直接读回全部成果 |
 | `/app/cache/cache/` | 真正的数据根（自动创建）：`movies/<番号>/`（meta.json + poster/fanart）、`actors/*.jpg`、`avatar-miss.json`、`server-config.backup.json` | 不用手动建。宿主机上就是 `<你挂的文件夹>/cache/` |
@@ -46,13 +46,21 @@ docker run -d --name javpaco -p 8090:8090 \
 
 > 端口：容器内 **8090**（`ENV PORT=8090`）。只暴露这一个端口即可。
 
-**示例影片**：镜像内置 118 部示例（`meta.json` + 竖版海报 + 剧照，约 117MB）。首次运行且离线缓存为空时自动载入，页面立刻有内容；配置自己的媒体库并扫描后自动让位。
+**示例影片**：v0.5.4 起示例包**不再随镜像/仓库分发**（那是具体影片的封面与元数据，随公开仓库发布撞 AUP 与 DMCA）。想开箱看到内容，自备一个种子包挂到 `/seed` 即可，见下一节。
 
 ## 女优名册与示例数据（运行时资源）
 
 - **女优名册 `actresses.json`**（约 16MB，**不入 git**）：本地部署目录存在则直接使用；缺失时 `server.js` 自动写入空 `[]`，各读取点不会崩溃。
 - **开箱即有完整名册**：把 `actresses.json` 放到项目/部署目录，或设置环境变量 `ROSTER_URL` 指向可访问的名册文件，首次启动时自动拉取；容器里还有每日自动同步（`GET/POST /api/roster/sync`，带防回退安全阀）。
-- **示例数据 `sample-cache/`**（118 部 / 约 117MB）：**随仓库分发**，Docker 构建时由 `COPY sample-cache` 打进镜像；这正是「没挂媒体也能立刻看到内容」的来源，也是 `docker build` 的硬前提 —— 该目录不存在会导致构建直接失败。
+- **示例数据（种子包）**：**自 v0.5.4 起不随仓库、不进镜像**（原 `sample-cache/` 是 118 部影片的封面与元数据，公开分发既撞 GitHub AUP 也撞 DMCA；同时也让 `docker build` 不再依赖该目录存在）。
+  - 想开箱就有内容：自备一个种子包，目录结构与原来的 `sample-cache/` 一致即可：
+    ```
+    <种子目录>/SEED_VER              # 一个整数，用于判断要不要刷新示例图片
+    <种子目录>/movies/<番号>/meta.json
+    <种子目录>/movies/<番号>/images/poster.jpg …
+    ```
+  - 指向方式：本地运行 `JP_SEED_DIR=/path/to/seed node server.js /media 8090`；Docker 里把种子包挂到 `/seed`（`-v /你的/种子包:/seed:ro`，镜像已 `ENV JP_SEED_DIR=/seed`）。
+  - 触发时机：仅当离线缓存**为空**（首次部署）时整包播进去；缓存里已有数据则跳过，不覆盖任何东西。种子包缺失时安静跳过，启动日志里有一句提示，功能完全正常。
 
 ## 主要功能
 

@@ -35,3 +35,6 @@ core
 .DS_Store
 **/.DS_Store
 actresses/
+
+# ── 示例包不进镜像（v0.5.4 起；不进构建上下文，构建更快且不再依赖该目录存在）──
+sample-cache/

@@ -50,7 +50,7 @@ const UI_ROOT = __dirname
 /* 应用版本号（语义化，不带 v 前缀）：设置 → 关于 显示的那个，也是「检查更新」比对的基准。
  * ⚠ 发版时三处一起改：这里、index.html 关于页写死的 v0.5.2、mac-app/build.sh 的 CFBundleShortVersionString。
  * JP_APP_VERSION 是将来给原生壳（Mac/Win）注入真实版本留的口子，注入后这里自动退让。 */
-const APP_VERSION = String(process.env.JP_APP_VERSION || '0.5.3').replace(/^v/i, '').trim()
+const APP_VERSION = String(process.env.JP_APP_VERSION || '0.5.4').replace(/^v/i, '').trim()
 
 /* 容器里实际挂进来的目录（读 /proc/self/mountinfo）。容器是隔离的：只看得见挂载进来的目录，
  * 本机路径（如 /Users/xxx/...）在容器内根本不存在。用于「导入视频整理」的报错提示与前端展示。 */
@@ -1446,7 +1446,59 @@ function hasAccess(req, p) {
   if (p === '/login' || p === '/api/login' || p === '/favicon.ico') return true
   if (p === '/' || p === '/index.html') { /* 主页也要口令，登录页单独走 /login */ }
   const m = /(?:^|;\s*)jpkey=([a-f0-9]{32})/.exec(req.headers.cookie || '')
-  return !!m && m[1] === accessToken()
+  return !!m && safeEq(m[1], accessToken())
+}
+
+/* ---------- 访问口令加固（v0.5.4）----------
+ * 只动三个点，读接口的行为一行没变：
+ *   ① 口令比对改定时安全比较 —— `===` 在第一个不同字节就返回，理论上能逐字节试出前缀；
+ *   ② 同一 IP 连续失败退避 —— 原来 /api/login 没有任何限流，字典跑一晚就能撞开一个 6 位口令；
+ *   ③ 写请求加同源校验（sameOrigin）—— 防跨站伪造，见该函数注释。
+ * ⚠ 反向代理（Nginx / Lucky / Traefik）后面，所有请求的 remoteAddress 都是代理地址，
+ *   失败计数会由全站共用一个桶。家里几个人用问题不大；要放宽改 LOGIN_MAX 即可。 */
+const safeEq = (a, b) => {
+  const A = Buffer.from(String(a)), B = Buffer.from(String(b))
+  if (A.length !== B.length) return false
+  return crypto.timingSafeEqual(A, B)
+}
+const LOGIN_FAIL = new Map()          // ip -> { n, until }
+const LOGIN_MAX = 5                   // 第 5 次失败起开始退避
+const LOGIN_CAP_MS = 15 * 60 * 1000   // 单次封顶 15 分钟（连续错十几次后基本等于锁死，重启即清零）
+function clientIp(req) {
+  const a = String((req.socket && req.socket.remoteAddress) || '')
+  return a.replace(/^::ffff:/, '') || '-'
+}
+function loginBlocked(ip) {
+  const r = LOGIN_FAIL.get(ip)
+  if (!r || !r.until) return 0
+  const left = r.until - Date.now()
+  return left > 0 ? left : 0
+}
+function loginFail(ip) {
+  const r = LOGIN_FAIL.get(ip) || { n: 0, until: 0 }
+  r.n++
+  if (r.n >= LOGIN_MAX) r.until = Date.now() + Math.min(LOGIN_CAP_MS, 5000 * Math.pow(2, r.n - LOGIN_MAX))
+  LOGIN_FAIL.set(ip, r)
+  /* 计数表不能无限长：过 5000 条时清掉已过期的记录（正常家用永远到不了） */
+  if (LOGIN_FAIL.size > 5000) { const now = Date.now(); for (const [k, v] of LOGIN_FAIL) if (!v.until || v.until < now) LOGIN_FAIL.delete(k) }
+  return r.n
+}
+/* 同源校验：写操作必须来自本站页面。
+ * 为什么本机也要查 —— 浏览器里任何一个网页都能向 127.0.0.1:8090 发 POST，
+ * 而那个请求的 TCP 对端地址正是 127.0.0.1；只靠 isLocalReq 放行，等于把本机实例交给任意网站。
+ * 只在浏览器带了 Origin 时才判定：curl / 脚本 / 手机客户端不带 Origin，不受影响；
+ * 反向代理若改写了 Host，则认 X-Forwarded-Host。 */
+function sameOrigin(req) {
+  const m = String(req.method || '').toUpperCase()
+  if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') return true
+  const o = req.headers.origin
+  if (!o) return true
+  if (o === 'null') return false                 // file:// / 沙箱 iframe：一律拒绝
+  let host = ''
+  try { host = new URL(o).host } catch (_) { return false }
+  const allow = [req.headers.host, req.headers['x-forwarded-host']]
+    .filter(Boolean).map(s => String(s).split(',')[0].trim().toLowerCase())
+  return allow.includes(host.toLowerCase())
 }
 const LOGIN_HTML = `<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>JAVPACO · 访问验证</title><style>
@@ -6575,18 +6627,29 @@ function libStats() {
     }
   })
 }
-/* 示例数据播种：镜像内置 sample-cache/（118 部 meta+竖版海报）。
+/* 示例数据播种（v0.5.4 起示例包**不再随仓库/镜像分发**，见 Dockerfile 注释）。
+ * 种子来源：$JP_SEED_DIR（默认 <程序目录>/sample-cache），期望结构：
+ *   <种子目录>/SEED_VER + <种子目录>/movies/<番号>/{meta.json,images/…}
  * 离线缓存目录还是空的（首次部署）→ 整包拷进去，页面立刻有内容可看；
- * 缓存里已有数据（老用户/已扫描过）则跳过，绝不覆盖。 */
+ * 缓存里已有数据（老用户/已扫描过）则跳过，绝不覆盖；种子目录不存在则安静跳过。 */
+const SEED_DIR = (() => {
+  const env = String(process.env.JP_SEED_DIR || '').trim()
+  return env ? path.resolve(env) : path.join(UI_ROOT, 'sample-cache')
+})()
 function seedSamples() {
   try {
-    const src = path.join(UI_ROOT, 'sample-cache', 'movies')
-    if (!fs.existsSync(src)) return
+    const src = path.join(SEED_DIR, 'movies')
     const dst = path.join(cacheDir(), 'movies')
     let cur = []
     try { cur = fs.readdirSync(dst).filter(n => !n.startsWith('.')) } catch (_) {}
     const verOf = dir => { try { return parseInt(fs.readFileSync(path.join(dir, 'SEED_VER'), 'utf8').trim(), 10) || 0 } catch (_) { return 0 } }
-    const sVer = verOf(path.join(UI_ROOT, 'sample-cache'))
+    if (!fs.existsSync(src)) {
+      /* 只在「确实是空库」时提示一句：老用户升级不该被打扰。
+       * 这句日志是空库用户唯一能知道「为什么看不到演示内容、怎么加回来」的入口。 */
+      if (!cur.length) console.log('[seed] 未发现示例包（' + SEED_DIR + '），跳过播种 —— 库是空的，挂载自己的种子目录到该路径即可（见 README）')
+      return
+    }
+    const sVer = verOf(SEED_DIR)
     let dVer = verOf(cacheDir())
     if (!cur.length) {   // 首次：整包拷进去
       fs.mkdirSync(dst, { recursive: true })
@@ -14728,10 +14791,37 @@ async function handleActorApi(req, res, p) {
   }
   /* ---------- 访问口令（可选）：设置里开启后，局域网里其他人要先输口令 ---------- */
   if (p === '/api/login') {
+    const ip = clientIp(req)
+    const wait = loginBlocked(ip)
+    if (wait) {
+      const sec = Math.ceil(wait / 1000)
+      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8', 'Retry-After': String(sec), 'Cache-Control': 'no-store' })
+      return res.end(JSON.stringify({ ok: false, error: '尝试次数过多，请 ' + sec + ' 秒后再试' }))
+    }
     const code = String(body.code || '')
-    if (!ACCESS_CODE() || code !== ACCESS_CODE()) return json(res, { ok: false, error: '口令不对' })
+    if (!ACCESS_CODE() || !safeEq(code, ACCESS_CODE())) {
+      const n = loginFail(ip)
+      const wait2 = loginBlocked(ip)
+      /* 刚好越过阈值：这一次就返回 429，不要嘴上说「再错 1 次」手上已经锁了 */
+      if (wait2) {
+        const sec = Math.ceil(wait2 / 1000)
+        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8', 'Retry-After': String(sec), 'Cache-Control': 'no-store' })
+        return res.end(JSON.stringify({ ok: false, error: '尝试次数过多，请 ' + sec + ' 秒后再试' }))
+      }
+      /* 不回报已错几次、也不确认口令是否存在（避免被用来探测配置），
+       * 只在快锁定时提醒，免得用户莫名其妙被挡。 */
+      const tip = n >= LOGIN_MAX - 2 ? '口令不对（再错 ' + (LOGIN_MAX - n) + ' 次将暂时锁定）' : '口令不对'
+      return json(res, { ok: false, error: tip })
+    }
+    LOGIN_FAIL.delete(ip)
     const token = accessToken()
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Set-Cookie': `jpkey=${token}; Path=/; HttpOnly; Max-Age=31536000; SameSite=Lax` })
+    /* 走 HTTPS（含反代转发的）才加 Secure；纯局域网 HTTP 加了会让 cookie 直接被丢弃 */
+    const https = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https' ||
+      !!(req.socket && req.socket.encrypted)
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
+      'Set-Cookie': 'jpkey=' + token + '; Path=/; HttpOnly; Max-Age=31536000; SameSite=Lax' + (https ? '; Secure' : '')
+    })
     return res.end('{"ok":true}')
   }
   /* ---------- 个人数据：评分 / 备注 / 自定义标签（批量加标签也走这里） ---------- */
@@ -16791,6 +16881,12 @@ const server = http.createServer((req, res) => {
   try {
     const u = new URL(req.url, 'http://x')
     const p = decodeURIComponent(u.pathname)
+    /* 跨站伪造（CSRF）拦截：写操作必须同源，否则任何网页都能代你改配置。
+     * 放在口令校验之前 —— 没开口令的实例同样需要这一层。 */
+    if (!sameOrigin(req)) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+      return res.end('{"ok":false,"error":"跨站请求被拒绝（Origin 与本站不同源）"}')
+    }
     /* 访问口令（可选）：开启后除登录页与本机之外都要先验证。
      * 本机判定走 TCP 对端地址（isLocalReq），不看 Host —— 见该函数上方注释。 */
     if (ACCESS_CODE() && !isLocalReq(req)) {

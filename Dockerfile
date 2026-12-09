@@ -25,9 +25,15 @@ RUN npm ci --omit=dev --no-audit --no-fund \
 COPY name-map.json name-alias.json rankings.json tags-zh.json actresses-extra.json ./
 
 # 头像库（actresses/，957MB）已改为在线按需抓取，不再 COPY 进镜像。
-# 示例影片包（sample-cache/movies/<番号>/：meta.json + 竖版海报，~8MB，118 部）：
-# 首次运行且离线缓存为空时自动播种（server.js seedSamples），没挂媒体也能看到内容。
-COPY sample-cache ./sample-cache
+# 示例影片包（sample-cache/movies/<番号>/：meta.json + 竖版海报，118 部 / 117MB）：
+# ⚠ v0.5.4 起**不再打进镜像、也不再进仓库**——它是第三方影片的封面与元数据，
+#   随公开仓库和 DockerHub 镜像分发既撞 GitHub AUP 也撞 DMCA；顺带镜像少 117MB、
+#   仓库少 117MB，且 `docker build` 不再因为缺这个目录而直接失败（2026-10-01 就栽过）。
+# 需要演示数据的人：把自备的种子包挂到 /seed（结构同 sample-cache：movies/<番号>/ + SEED_VER），
+# 首次启动且离线缓存为空时会自动播进去；不挂则启动后是空库，功能完全正常。
+# 见 README「示例数据」一节。
+ENV JP_SEED_DIR=/seed
+RUN mkdir -p /seed
 # 个人数据（server-config.json / watch.json / userdata.json / media-path.txt）已被 .dockerignore 排除。
 
 ENV PORT=8090
