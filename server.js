@@ -7812,7 +7812,10 @@ async function codecFixOne(code) {
  * POST /api/actor/save    {idx,name,fields,iconPath,iconData,tags} → 写回 actresses.json / 头像文件
  * 依赖 docker-compose 里项目目录以读写方式挂载（之前是 :ro，编辑功能需要落盘）。
  */
-const ROSTER = path.join(UI_ROOT, 'actresses.json')
+/* 名册是运行时数据（.gitignore，不进镜像）：写进 UI_ROOT（镜像层）的话，
+ * 换镜像/重启容器就全丢 —— 每日同步拉到的、手动改的名字头像都白改。
+ * 统一落到持久缓存目录（容器里 bind mount 到宿主机）。 */
+const ROSTER = path.join(cacheDir(), 'actresses.json')
 const AVA_DIR = path.join(UI_ROOT, 'actresses')
 const MN_BASE = 'https://www.minnano-av.com/'
 /* minnano 云端中转：家里宽带对该站是 SNI 阻断（TCP 即 RST），但 GitHub raw / jsDelivr 国内直连可达。
@@ -8335,7 +8338,7 @@ async function actorIconWeb(name, idx, mnid) {
  * 内置 actresses.json 是 minnano 全量同步来的（2.5 万条），但仍有查不到的（如只在无码厂出现的名字）。
  * 这些记录单独存一份，读取 /actresses.json 时合并到末尾 —— 前端拿到的 idx = 名册长度 + 附加序号，
  * 保存时按 idx 是否越界即可判断该写哪一份。 */
-const EXTRA_ROSTER = path.join(UI_ROOT, 'actresses-extra.json')
+const EXTRA_ROSTER = path.join(cacheDir(), 'actresses-extra.json')
 function readExtraRoster() {
   try {
     const v = JSON.parse(fs.readFileSync(EXTRA_ROSTER, 'utf8'))
@@ -16748,7 +16751,7 @@ try { if (!fs.existsSync(MERGE_FILE)) fs.writeFileSync(MERGE_FILE, '{}') } catch
  *   避免每天白拉 16MB。探测失败则照常走全量。
  * 默认每天 04:00 同步（CFG.rosterSyncHour 可改），CFG.rosterSync === false 可关闭。 */
 const RELAY_ROSTER_API = RELAY_API + 'roster.json'
-const ROSTER_SYNC_STATE = path.join(UI_ROOT, 'roster-sync-state.json')
+const ROSTER_SYNC_STATE = path.join(cacheDir(), 'roster-sync-state.json')
 const ROSTER_SYNC = { running: false, phase: '', last: 0, ok: false, remote: 0, before: 0, added: 0, filled: 0, error: '', skipped: false, note: '', remoteSize: 0 }
 function rosterSyncState() { try { return JSON.parse(fs.readFileSync(ROSTER_SYNC_STATE, 'utf8')) || {} } catch (_) { return {} } }
 function rosterSyncHour() { const h = parseInt(CFG.rosterSyncHour, 10); return isNaN(h) ? 4 : Math.max(0, Math.min(23, h)) }
@@ -17662,6 +17665,12 @@ const server = http.createServer((req, res) => {
         ['/actresses.json', '/name-map.json', '/name-alias.json', '/actor-merge.json', '/rankings.json', '/tags-zh.json'].includes(p)) {
       /* 白名单只是前缀，还得挡住 ../ 目录穿越（/covers/../server-config.json 之类） */
       if (p.split('/').includes('..')) { res.writeHead(403); return res.end('Forbidden') }
+      /* 名册类运行时数据优先读持久缓存目录：UI_ROOT 是镜像层，容器重启/换镜像后
+       * 写进去的就没了；缓存目录在容器里是 bind mount，每日同步与手动改动才存得住。 */
+      if (/^\/(actresses|actresses-extra|name-map|name-alias|actor-merge|rankings|tags-zh)\.json$/.test(p)) {
+        const fp0 = path.join(cacheDir(), p.slice(1))
+        try { if (fs.statSync(fp0).isFile()) return sendFile(req, res, fp0) } catch (_) {}
+      }
       const fp = path.join(UI_ROOT, p)
       if (fp.startsWith(UI_ROOT + path.sep)) return sendFile(req, res, fp)
     }
