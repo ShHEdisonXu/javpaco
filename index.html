@@ -30201,6 +30201,31 @@ html.softfs-open footer { display: none !important; }
   .sno-card:hover { transform: none; }
 }
 
+/* ===== 2026-12-10 横屏手机播放器铺满 =====
+ * 移动端样式全在 @media (max-width: 768px) 里，横屏手机宽 844（iPhone 14/15/16 都是）——
+ * 整块不命中，播放器退化成桌面规则：94vw 圆角卡片 + hero 按视频比例算宽度。
+ * 实测 844×390 下只占 652×367，右侧空出 141px 直接露出页面底色。横屏看片必须满屏。 */
+@media (orientation: landscape) and (max-height: 520px) {
+  .modal-mask:has(.vwrap) { background: #000 !important; backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
+  .modal:has(.vwrap) {
+    width: 100vw !important; max-width: 100vw !important;
+    height: 100vh !important; max-height: 100vh !important;
+    border-radius: 0 !important; margin: 0 !important; animation: none !important;
+  }
+  .modal:has(.vwrap) .modal-hero {
+    width: 100% !important; height: 100% !important;
+    max-height: none !important; aspect-ratio: auto !important; border-radius: 0 !important;
+  }
+  /* 横屏时刘海在侧边：返回键要避让左侧安全区，否则被挖孔/圆角吃掉 */
+  .vwrap .vclose { left: calc(10px + env(safe-area-inset-left, 0px)) !important; }
+  .vosd-top { padding-left: calc(64px + env(safe-area-inset-left, 0px)) !important; }
+  /* 导航链接同样被压成逐字竖排（「首 页」「影 片 库」）：横屏下 a 被 flex 压缩，
+   * 文字只能换行。这里禁止换行 + 收紧间距，放不下时让链接条自己横滚。 */
+  .nav-links { gap: 12px !important; overflow-x: auto; scrollbar-width: none; -ms-overflow-style: none; }
+  .nav-links::-webkit-scrollbar { display: none; }
+  .nav-links a { white-space: nowrap !important; flex: none; font-size: 13px; }
+}
+
 /* ===== 2026-12-09 体验修正（移动端） ===== */
 /* 破图占位：不再显示浏览器破图图标，改为渐变块，与卡片底色一致 */
 img.img-broken {
