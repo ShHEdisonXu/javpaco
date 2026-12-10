@@ -14603,14 +14603,22 @@ var _ADD_HIST = [], _ADD_HIST_AT = 0
  * 失败信息是一整段长句，看不出共性；855 条历史一次全渲染进 330px 窄列（6840 个 DOM 节点）。
  * 现在：一条状态栏 + 分段切换（一次只看一组）+ 失败按原因分组 + 历史先 50 条。 */
 const AT_TABS = ['run', 'wait', 'fail', 'hist']
+/* 存储键带版本号：旧版把「自动落位」也写进去了，很多人硬盘里躺着
+ * javpaco.attab="fail"，光改写入逻辑他们还是会被钉在失败页。
+ * 换键让那份脏数据自然失效，一次就干净了。 */
+const AT_TAB_KEY = 'javpaco.attab2'
 function atTab(name, silent) {
   const box = document.getElementById('addTasks'); if (!box) return
   const n = AT_TABS.indexOf(name) >= 0 ? name : 'run'
   box.setAttribute('data-attab', n)
   const tabs = box.querySelectorAll('.atx-tab')
   for (let i = 0; i < tabs.length; i++) tabs[i].classList.toggle('on', tabs[i].getAttribute('data-at') === n)
-  if (!silent) window.__atUserPicked = true
-  try { localStorage.setItem('javpaco.attab', n) } catch (_) {}
+  /* 只有用户真的点了才记住；自动落位（silent）不写 —— 否则「上次自动停在失败」
+   * 会变成下次进页面也强制停在失败，哪怕这会儿正在刮 */
+  if (!silent) {
+    window.__atUserPicked = true
+    try { localStorage.setItem(AT_TAB_KEY, n) } catch (_) {}
+  }
   if (n === 'hist') { try { addHistLoad() } catch (_) {} }
 }
 window.atTab = atTab
@@ -24809,7 +24817,7 @@ window.setAutoDlMax = async function () {
           window.__atInitDone = 1
           if (!window.__atUserPicked) {
             var savedTab = ''
-            try { savedTab = localStorage.getItem('javpaco.attab') || '' } catch (_) {}
+            try { savedTab = localStorage.getItem(AT_TAB_KEY) || '' } catch (_) {}
             var pick = savedTab || (runRows.length ? 'run' : (waitRows.length ? 'wait' : (failRows.length ? 'fail' : 'hist')))
             if (window.atTab) window.atTab(pick, true)
           }
