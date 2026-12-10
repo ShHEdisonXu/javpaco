@@ -8867,10 +8867,16 @@ function lbEmptyHint() {
   let actorTip = false
   if (m) {
     const pre = m[1] + '-'
+    const want = m[1] + m[2]
+    /* 先查「这一部到底在不在库」：在库却 0 结果，说明是筛选/目录树挡住了，说「没有」
+     * 就是假话（实测 ABF-292 在库，但选着「单体」筛选时搜它就 0 结果）。 */
+    const exact = LIB.some(x => String(x.code || '').toUpperCase().replace(/[^0-9A-Z]/g, '') === want)
     const hasPre = LIB.some(x => String(x.code || '').toUpperCase().startsWith(pre))
-    tips.push(hasPre
-      ? `「${m[1]}」系列库里收着别的片，但没有 ${m[1]}-${m[2]}`
-      : `库里没有 ${m[1]} 这个系列，检查下前缀拼写？`)
+    tips.push(exact
+      ? `库里有 ${m[1]}-${m[2]}，可能是筛选条件或目录把它挡住了`
+      : hasPre
+        ? `「${m[1]}」系列库里收着别的片，但没有 ${m[1]}-${m[2]}`
+        : `库里没有 ${m[1]} 这个系列，检查下前缀拼写？`)
   } else if (/[0-9]/.test(q) && /[-\s_]/.test(q)) {
     tips.push('番号可以去掉横杠再试（ABF292）')
   }
