@@ -357,7 +357,7 @@ function pvOnlineCached(code) {
 const PV_ONLINE_WARM_FILE = () => path.join(cacheDir(), 'previews-online.json')
 /* JavDB 直链带签名，实测约 3 小时有效；落盘只收 45 分钟内的（保守），读回后按「刚查的」算 TTL */
 const PV_WARM_KEEP_MS = 45 * 60 * 1000
-let PVWARM = { on: false, timer: null, queue: [], done: 0, miss: 0, fail: 0 }
+let PVWARM = { on: false, timer: null, queue: [], total: 0, done: 0, miss: 0, fail: 0 }
 function pvWarmSave() {
   try {
     const map = {}, now = Date.now()
@@ -415,7 +415,7 @@ function pvWarmStart(priorityCodes) {
     PVWARM.queue = pri.filter(c => !seen.has(bare(c))).concat(q)
   } else PVWARM.queue = q
   if (!PVWARM.queue.length) return
-  PVWARM.on = true; PVWARM.done = 0; PVWARM.miss = 0; PVWARM.fail = 0
+  PVWARM.on = true; PVWARM.total = PVWARM.queue.length; PVWARM.done = 0; PVWARM.miss = 0; PVWARM.fail = 0
   console.log('[preview] 线上预览地址预热开始：' + PVWARM.queue.length + ' 个番号（后台串行，不占用户操作）')
   pvWarmPump()
 }
@@ -17295,10 +17295,22 @@ const server = http.createServer((req, res) => {
      * 线上动图（JavDB 预览片）走 /api/preview/online，按番号现查（正负都有缓存）。
      * 抽帧参数改版时只需改服务端 PREV_FILE，前端不用跟着改。 */
     if (p === '/api/previews') {
-      if (!previewEnabled()) return json(res, { ok: true, on: false, codes: [], file: PREV_FILE })
+      if (!previewEnabled()) return json(res, { ok: true, on: false, codes: [], run: { on: false, queue: 0, done: 0, miss: 0, fail: 0 }, file: PREV_FILE })
       const codes = previewScanCodes()
       for (const c of PREV_SET) if (codes.indexOf(c) < 0) codes.push(c)
-      return json(res, { ok: true, on: true, codes, file: PREV_FILE })
+      /* 任务总览要「当前这一轮生成到哪儿了」：把预热器的实时计数一起带出去。
+       * 单独开一个接口不值当 —— 前端本来就在拉这个列表，多带 5 个数字不增加请求数。 */
+      return json(res, {
+        ok: true, on: true, codes, file: PREV_FILE,
+        run: {
+          on: !!PVWARM.on,
+          queue: (PVWARM.queue || []).length,
+          total: Number(PVWARM.total) || 0,
+          done: Number(PVWARM.done) || 0,
+          miss: Number(PVWARM.miss) || 0,
+          fail: Number(PVWARM.fail) || 0
+        }
+      })
     }
     /* 悬停预览·线上动图（JavDB 官方预览片，真 HLS 视频，浏览器端 hls.js 直连拉流）：
      *   /api/preview/online           → JSON { ok, url, marks, total, slices }
