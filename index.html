@@ -2430,6 +2430,8 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || /^(localh
   .mv-rail .rail-head .rail-h { margin: 0; flex: 1; min-width: 0; }
   .mv-rail .rail-go { font: inherit; font-size: 11.5px; padding: 5px 11px; border-radius: 999px; background: rgba(255,255,255,.07); color: var(--text-2); border: 1px solid rgba(255,255,255,.14); cursor: pointer; white-space: nowrap; flex: none; transition: background .15s, border-color .15s, color .15s; }
   .mv-rail .rail-go:hover { background: var(--accent); border-color: var(--accent); color: #fff; }
+  /* 截断后的尾巴按钮：整行宽，左右居中，视觉上收住这一栏 */
+  .mv-rail .rail-more { width: 100%; flex: none; justify-content: center; text-align: center; margin-top: 2px; }
   .mv-rail .rail-h::before { content: ""; width: 4px; height: 14px; background: var(--accent); border-radius: 2px; flex: none; }
   .mv-rail .rail-h em { font-style: normal; font-size: 11px; color: var(--text-dim); font-weight: 400; }
   .rail-item { position: relative; flex: none; aspect-ratio: var(--rail-ratio, var(--fan-ratio, 1.488)); border-radius: var(--mv-rail-rad, 10px); background-size: cover; background-position: center; overflow: hidden; cursor: pointer; box-shadow: 0 8px 26px rgba(0,0,0,.45); transition: transform .18s, box-shadow .18s; }
@@ -2850,6 +2852,125 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || /^(localh
   .add-tasks .ap-job:hover { background: rgba(255,255,255,.05); }
   .add-tasks .ap-job.sel { background: rgba(var(--accent-rgb),.14); }
   .add-tasks .ap-job.sel .cd { color: #fff; }
+  /* ================= 刮削任务：状态栏 + 单栏切换（2026-12-10 重做） =================
+     旧版是 4 个并列面板（排队中/刮削中/失败/历史），各占 1/4 宽且等高：
+     排队中、刮削中经常是空的，一半界面写着「暂无」；失败信息一整段长句平铺；
+     855 条历史一次全渲染进 330px 宽的窄列。新版一次只展示一组，空组不占位。 */
+  .atx-h { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .atx-dot { width: 7px; height: 7px; border-radius: 50%; background: #3ad19a; box-shadow: 0 0 0 3px rgba(58,209,154,.14); flex: none; }
+  .atx-dot.run { background: var(--accent); box-shadow: 0 0 0 3px rgba(var(--accent-rgb),.18); animation: atxPulse 1.5s ease-in-out infinite; }
+  .atx-dot.paused { background: #e0a63c; box-shadow: 0 0 0 3px rgba(224,166,60,.18); }
+  @keyframes atxPulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
+  .atx-title { font-size: 14px; font-weight: 800; letter-spacing: .2px; }
+  .atx-state { font-size: 12px; color: var(--text-dim); }
+  .atx-grow { flex: 1 1 auto; }
+  .atx-btn { font: inherit; font-size: 11.5px; padding: 5px 11px; border-radius: 8px; cursor: pointer; background: rgba(255,255,255,.05); color: var(--text-2); border: 1px solid rgba(255,255,255,.12); white-space: nowrap; }
+  .atx-btn:hover { border-color: rgba(255,255,255,.24); color: #fff; }
+  .atx-btn.primary { background: rgba(255,107,107,.12); border-color: rgba(255,140,140,.34); color: #ffb3b3; font-weight: 600; }
+  .atx-btn.primary:hover { background: rgba(255,107,107,.22); border-color: rgba(255,140,140,.6); color: #fff; }
+  .atx-btn[disabled] { opacity: .5; cursor: default; }
+  .atx-tabs { display: flex; gap: 2px; margin: 12px 0 0; border-bottom: 1px solid rgba(255,255,255,.09); overflow-x: auto; scrollbar-width: none; }
+  .atx-tabs::-webkit-scrollbar { display: none; }
+  .atx-tab { font: inherit; font-size: 12.5px; padding: 9px 14px 10px; border: 0; background: none; color: var(--text-dim); cursor: pointer; border-bottom: 2px solid transparent; display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+  .atx-tab:hover { color: var(--text-2); }
+  .atx-tab.on { color: #fff; border-bottom-color: var(--accent); }
+  .atx-n { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 999px; background: rgba(255,255,255,.09); color: var(--text-2); font-variant-numeric: tabular-nums; }
+  .atx-tab.on .atx-n { background: rgba(var(--accent-rgb),.2); color: #fff; }
+  .atx-n.bad.has { background: rgba(255,107,107,.18); color: #ffb3b3; }
+  .atx-n.run.has { background: rgba(76,194,255,.18); color: #7ad0ff; }
+  .atx-body { padding-top: 12px; }
+  .atx-pane { display: none; }
+  .add-tasks[data-attab="run"]  .atx-pane[data-at="run"],
+  .add-tasks[data-attab="wait"] .atx-pane[data-at="wait"],
+  .add-tasks[data-attab="fail"] .atx-pane[data-at="fail"],
+  .add-tasks[data-attab="hist"] .atx-pane[data-at="hist"] { display: block; }
+  /* 队列状态条挪到 tab 下面当副行，不再和标题抢一行 */
+  .add-tasks .add-queuebar { margin: 12px 0 0; }
+  .add-tasks #addProg { margin-top: 0; margin-bottom: 10px; }
+
+  /* ---- 失败分组 ---- */
+  .atx-group { margin-bottom: 14px; }
+  .atx-group:last-child { margin-bottom: 0; }
+  .atx-group-h { display: flex; align-items: center; gap: 9px; margin: 0 0 7px; }
+  .atx-tag { font-size: 11.5px; font-weight: 700; padding: 2px 8px; border-radius: 6px; flex: none; }
+  .atx-tag.catch { background: rgba(255,176,32,.14); color: #ffd18a; }
+  .atx-tag.miss { background: rgba(150,150,170,.16); color: #c9c9d6; }
+  .atx-tag.unknown { background: rgba(120,170,255,.13); color: #a9c8ff; }
+  .atx-tag.stop { background: rgba(150,150,170,.13); color: #b9b9c6; }
+  .atx-tag.other { background: rgba(255,107,107,.13); color: #ffb3b3; }
+  .atx-why { font-size: 11.5px; color: var(--text-dim); flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .atx-group-btn { font: inherit; font-size: 11.5px; padding: 4px 10px; border-radius: 7px; cursor: pointer; background: rgba(255,255,255,.05); color: var(--text-2); border: 1px solid rgba(255,255,255,.12); flex: none; }
+  .atx-group-btn:hover { border-color: var(--accent); color: #fff; }
+
+  /* ---- 任务行（三个 pane 共用）：桌面单行，手机三行 ---- */
+  .ap-jobs { display: flex; flex-direction: column; gap: 6px; }
+  .ap-jobs .ap-job { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-radius: 10px;
+    background: rgba(255,255,255,.03); border: 1px solid rgba(255,255,255,.05); overflow: hidden; }
+  .ap-jobs .ap-job:hover { border-color: rgba(255,255,255,.14); background: rgba(255,255,255,.05); }
+  .ap-jobs .ap-job.run { background: rgba(76,194,255,.06); border-color: rgba(76,194,255,.16); }
+  .ap-jobs .ap-job.fail { background: rgba(255,107,107,.05); border-color: rgba(255,107,107,.12); }
+  .ap-jobs .ap-job .cd { flex: none; font-weight: 700; font-size: 12.5px; letter-spacing: .3px; color: #e2e2ea; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .ap-jobs .ap-job .ap-via { flex: none; font-size: 10px; padding: 0 5px; border-radius: 5px; border: 1px solid rgba(255,255,255,.14); color: var(--text-2); background: rgba(255,255,255,.05); }
+  .ap-jobs .ap-job .ap-via.v-订阅 { border-color: rgba(255,190,120,.35); color: #ffca8f; background: rgba(255,170,80,.12); }
+  .ap-jobs .ap-job .ap-via.v-离线 { border-color: rgba(120,200,255,.35); color: #8fd0ff; background: rgba(80,170,255,.12); }
+  .ap-jobs .ap-job .msg { flex: 1 1 auto; min-width: 0; font-style: normal; font-size: 11.5px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ap-jobs .ap-job .ap-r { flex: none; font-style: normal; font-size: 11.5px; color: var(--text-dim); opacity: .85; font-variant-numeric: tabular-nums; }
+  .ap-jobs .ap-job .ops { flex: none; display: inline-flex; gap: 5px; }
+  .ap-jobs .ap-job .atx-op { font: inherit; font-size: 11px; padding: 3px 9px; border-radius: 6px; cursor: pointer;
+    background: rgba(255,255,255,.06); color: var(--text-2); border: 1px solid rgba(255,255,255,.12); white-space: nowrap; }
+  .ap-jobs .ap-job .atx-op:hover { border-color: var(--accent); color: #fff; }
+  .ap-jobs .ap-job .atx-op.primary { background: rgba(var(--accent-rgb),.16); border-color: rgba(var(--accent-rgb),.4); color: #fff; }
+  .ap-jobs .ap-job .atx-op.danger:hover { border-color: rgba(255,90,90,.7); color: #ffb3b3; background: rgba(255,90,90,.15); }
+  /* 失败行的三个计数胶囊。⚠ 不能叫 .chip —— 那是筛选胶囊的全局类（padding 7px 16px、
+     display:block），套上来会变成三个大色块，把一行撑成四行（真踩过）。 */
+  .ap-jobs .ap-job .atx-chips { display: inline-flex; gap: 5px; flex-wrap: wrap; flex: none; }
+  .ap-jobs .ap-job .atx-chip { font-size: 10.5px; font-weight: 600; line-height: 1.6; padding: 0 7px;
+    border-radius: 6px; background: rgba(255,255,255,.07); color: var(--text-2); white-space: nowrap; display: inline-block; }
+  .ap-jobs .ap-job .atx-chip.b { background: rgba(255,176,32,.15); color: #ffd18a; }
+  .ap-jobs .ap-job .atx-chip.r { background: rgba(255,107,107,.14); color: #ffb3b3; }
+  /* #scrapeDetail 原来借用订阅页女优卡的 .sd-card：那是一个 flex 列 + align-items:center，
+     套上来整张卡（连站点日志）全居中、日志框还被挤窄，读起来很别扭。
+     现在改用自己的 sdx-card，彻底不撞名。 */
+  .add-tasks #scrapeDetail.sdx-card { text-align: left; }
+  .ap-jobs .atx-none, .ap-jobs .aq-none, .ap-jobs .ap-none { padding: 26px 4px; text-align: center; font-size: 12.5px; color: var(--text-dim); }
+
+  /* ---- 历史：表格式 ---- */
+  .atx-hist { border: 1px solid rgba(255,255,255,.07); border-radius: 12px; overflow-x: auto; }
+  .atx-ht { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .atx-ht th { text-align: left; font-weight: 600; font-size: 11px; color: var(--text-dim); padding: 9px 12px;
+    border-bottom: 1px solid rgba(255,255,255,.09); background: rgba(255,255,255,.02); white-space: nowrap; }
+  .atx-ht td { padding: 8px 12px; border-bottom: 1px solid rgba(255,255,255,.045); white-space: nowrap; }
+  .atx-ht tr:last-child td { border-bottom: 0; }
+  .atx-ht tbody tr { cursor: pointer; }
+  .atx-ht tbody tr:hover td { background: rgba(255,255,255,.03); }
+  .atx-ht .c-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 600; color: #e2e2ea; }
+  .atx-ht .c-dim { color: var(--text-dim); }
+  .atx-pill { font-size: 10.5px; font-weight: 700; padding: 1.5px 7px; border-radius: 999px; }
+  .atx-pill.ok { background: rgba(58,209,154,.14); color: #8ef0c4; }
+  .atx-pill.bad { background: rgba(255,107,107,.15); color: #ffb3b3; }
+  .atx-pill.q { background: rgba(150,150,170,.16); color: #c9c9d6; }
+  .atx-del { font: inherit; border: 0; background: none; color: var(--text-dim); cursor: pointer; padding: 2px 4px; border-radius: 5px; }
+  .atx-del:hover { color: #ffb3b3; background: rgba(255,90,90,.14); }
+  .atx-more { display: flex; justify-content: center; padding: 10px; border-top: 1px solid rgba(255,255,255,.06); }
+  .atx-more button { font: inherit; font-size: 12px; padding: 6px 16px; border-radius: 8px; cursor: pointer;
+    background: rgba(255,255,255,.05); color: var(--text-2); border: 1px solid rgba(255,255,255,.12); }
+  .atx-more button:hover { border-color: var(--accent); color: #fff; }
+  .atx-hist .ah-empty { padding: 26px 12px; text-align: center; font-size: 12.5px; color: var(--text-dim); }
+
+  @media (max-width: 768px) {
+    .atx-h { gap: 8px; }
+    .atx-title { font-size: 13.5px; }
+    .atx-btn { padding: 5px 9px; }
+    .atx-tab { padding: 8px 11px 9px; font-size: 12px; }
+    /* 任务行：番号 + 来源 + 时间一行，原因一行，操作靠右 */
+    .ap-jobs .ap-job { flex-wrap: wrap; row-gap: 5px; padding: 10px 11px; }
+    .ap-jobs .ap-job .msg { flex: 1 0 100%; order: 5; white-space: normal; line-height: 1.45; }
+    .ap-jobs .ap-job .ap-r { order: 4; margin-left: auto; }
+    .ap-jobs .ap-job .ops { order: 6; margin-left: auto; }
+    .ap-jobs .ap-job .atx-chips { order: 3; flex: 0 1 auto; }
+    .atx-ht .hide-m { display: none; }
+    .atx-ht th, .atx-ht td { padding: 8px; }
+  }
   .ap-job .idx { flex: 0 0 auto; font-size: 11px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
   /* ---- 刮削进度面板（批量：逐条状态 + 总进度） ---- */
   .add-prog { margin-top: 18px; border: 1px solid rgba(255,255,255,.09); border-radius: 12px; background: rgba(255,255,255,.03); padding: 14px 16px 12px; }
@@ -12717,12 +12838,24 @@ function renderMovie(codeEnc) {
         <div class="ri-cap"><span class="ri-code">${libEsc(v.code)}</span><span class="ri-title">${libEsc(v.title)}</span></div>
       </div>`
   }
+  /* 右栏最多铺 12 张，剩下的交给「进入该系列」。以前是整族全铺：
+   * VRKM 一族 108 部时详情页要渲染 108 张卡 = 108 个 background-image 请求、
+   * DOM 多出 300+ 个节点，桌面冷加载实测 161 条图片请求里 108 条来自这里；
+   * 而这一栏是 292px 宽的 sticky 滚动条，滚到第 20 张就没人往下翻了。 */
+  const RAIL_MAX = 12
+  let railShown = railList.slice(0, RAIL_MAX)
+  /* 当前这部如果排在 12 名之外（比如系列第 60 集），把最后一张替换成它 ——
+   * 否则「· 当前」标记看不到，用户会以为自己不在这个系列里 */
+  const curIdx = railList.findIndex(v => v.lid === x.lid)
+  if (curIdx >= RAIL_MAX) railShown = railList.slice(0, RAIL_MAX - 1).concat([railList[curIdx]])
+  const railMore = railList.length > RAIL_MAX ? `
+    <button class="rail-go rail-more" onclick="location.hash='#/seriesno/${encodeURIComponent(xKey)}'">还有 ${railList.length - RAIL_MAX} 部 · 进入该系列 ›</button>` : ''
   const railHtml = railList.length >= 2 ? `
     <div class="rail-head">
       <h3 class="rail-h">同系列影片<em>${railList.length} 部</em></h3>
       <button class="rail-go" onclick="location.hash='#/seriesno/${encodeURIComponent(xKey)}'">进入该系列 ›</button>
     </div>
-    ${railList.map(v => railCard(v, v.lid === x.lid)).join('')}` : (actorRail.length ? `
+    ${railShown.map(v => railCard(v, v.lid === x.lid)).join('')}${railMore}` : (actorRail.length ? `
     <div class="rail-head">
       <h3 class="rail-h">${libEsc(x.actors[0])} 的其他作品<em>库里 ${actorRail.length} 部</em></h3>
       <button class="rail-go" onclick="location.hash='#/actor/${encodeURIComponent(x.actors[0])}'">演员页 ›</button>
@@ -14179,29 +14312,27 @@ function renderAdd() {
       <div class="add-actions"><span id="addStatus" class="add-status"></span></div>
     </div>
 
-    <!-- ② 刮削任务（2026-10-13 重排：从右栏改为全宽区，id/内部结构不动） -->
+    <!-- ② 刮削任务（2026-12-10 重做：四块并列看板 → 状态栏 + 单栏切换）
+         旧结构 4 个面板各占 1/4 宽，其中「排队中/刮削中」经常是空的，一半界面写着「暂无」；
+         失败信息是一整段长句平铺，看不出共性；855 条历史一次全渲染。
+         新结构：顶部状态 + 分段切换，一次只看一组；失败按原因分组，行内直接可重试。
+         容器 id 全部保留（addProg / addJobsQ·R·F / atHistTable / aqb*）——
+         __taskPoll / paintCol / aqbRefresh 等既有轮询与按钮逻辑不用改就能继续工作。 -->
     <div class="add-tasks" id="addTasks" data-mod="addtasks" data-st="addtasks">
-          <div class="at-head">
-            <span class="at-title">刮削任务</span>
-            <span class="at-count" id="addTaskCount"></span>
-            <span class="at-act">
-              <button class="at-btn" id="addClearBtn" style="display:none" onclick="addClearDone()" title="只移除已经跑完（成功/失败）的记录，排队中和正在跑的保留">清空已完成</button>
-            </span>
+          <div class="atx-h">
+            <span class="atx-dot" id="atxDot"></span>
+            <span class="atx-title">刮削任务</span>
+            <span class="atx-state" id="atxState">队列空闲</span>
+            <span class="atx-grow"></span>
+            <button class="atx-btn primary" id="atxRetryAll" onclick="__retryAllFailed()" title="把历史里所有失败的番号逐条重新排队（会先清掉它们已有的离线数据）">⟳ 重试全部失败</button>
+            <button class="atx-btn" id="addClearBtn" style="display:none" onclick="addClearDone()" title="只移除已经跑完（成功/失败）的记录，排队中和正在跑的保留">清空已完成</button>
           </div>
-          <div id="addProg" class="add-prog" style="display:none">
-            <div class="ap-head">
-              <div class="ap-title" id="addProgTitle"></div>
-              <div class="ap-sub" id="addProgSub"></div>
-              <span class="ap-act">
-                <button class="ap-btn" id="addRetryBtn" style="display:none" onclick="addRetryFail()"></button>
-                <button class="ap-btn ghost" id="addClearFailBtn" style="display:none" onclick="addClearFail()">🗑 清空失败项</button>
-                <button class="ap-btn stop" id="addStopBtn" style="display:none" onclick="addStop()">■ 停止</button>
-              </span>
-            </div>
-            <div class="ap-bar"><i id="addProgBar"></i></div>
-            <details class="ap-logwrap" id="addLogWrap"><summary>站点明细（诊断用 · 每站返回结果实时刷）</summary><div class="ap-log" id="addProgLog"></div></details>
+          <div class="atx-tabs" role="tablist">
+            <button class="atx-tab" data-at="run" role="tab" onclick="atTab('run')">进行中<span class="atx-n run" id="atNRun">0</span></button>
+            <button class="atx-tab" data-at="wait" role="tab" onclick="atTab('wait')">排队<span class="atx-n" id="atNWait">0</span></button>
+            <button class="atx-tab" data-at="fail" role="tab" onclick="atTab('fail')">失败<span class="atx-n bad" id="atNFail">0</span></button>
+            <button class="atx-tab" data-at="hist" role="tab" onclick="atTab('hist')">历史<span class="atx-n" id="atNHist">0</span></button>
           </div>
-          <div class="at-empty" id="addEmpty">暂无任务。<br>在上面填番号点「开始刮削」即可，<b>刮削中也能继续加</b>，新番号会排队等待。</div>
           <div class="add-queuebar" id="addQueueBar">
             <span class="aqb-title">入库队列</span>
             <span class="aqb-item"><b id="aqbWait">—</b> 待跑</span>
@@ -14210,44 +14341,40 @@ function renderAdd() {
             <span class="aqb-item"><b id="aqbDone">—</b> 已处理</span>
             <span class="aqb-fail" id="aqbFail"></span>
             <span class="aqb-act">
-              <button class="aqb-btn" id="aqbRetryAll" onclick="__retryAllFailed()" title="把列表里所有失败任务逐条重新排队（会先清掉它们已有的离线数据）">⟳ 全部重试</button>
-              <button class="aqb-btn stop" id="aqbStop" onclick="aqbStopActive()" style="display:none" title="中止正在刮削的任务；队列里还没开始的番号不受影响">⏹ 停止正在刮的</button>
+              <button class="aqb-btn" id="aqbStop" onclick="aqbStopActive()" style="display:none" title="中止正在刮削的任务；队列里还没开始的番号不受影响">⏹ 停止正在刮的</button>
               <button class="aqb-btn" id="aqbPause" onclick="aqbTogglePause()" title="暂停/继续队列">⏸ 暂停</button>
               <button class="aqb-btn" onclick="aqbClear()" title="清空待跑队列（已入库的不受影响）">清空待跑</button>
             </span>
           </div>
-          <div class="ap-board">
-            <section class="ap-panel ap-wait">
-              <div class="ap-panel-h">
-                <span class="dot-wait"></span>排队中 <i id="addCntQ"></i>
+          <div class="atx-body">
+            <!-- 进行中：页内批量进度（addProg，服务端队列在刮时由 paintScrapeDetail 让位）+ 服务端在刮的每一条 -->
+            <section class="atx-pane" data-at="run">
+              <div id="addProg" class="add-prog" style="display:none">
+                <div class="ap-head">
+                  <div class="ap-title" id="addProgTitle"></div>
+                  <div class="ap-sub" id="addProgSub"></div>
+                  <span class="ap-act">
+                    <button class="ap-btn" id="addRetryBtn" style="display:none" onclick="addRetryFail()"></button>
+                    <button class="ap-btn ghost" id="addClearFailBtn" style="display:none" onclick="addClearFail()">🗑 清空失败项</button>
+                    <button class="ap-btn stop" id="addStopBtn" style="display:none" onclick="addStop()">■ 停止</button>
+                  </span>
+                </div>
+                <div class="ap-bar"><i id="addProgBar"></i></div>
+                <details class="ap-logwrap" id="addLogWrap"><summary>站点明细（诊断用 · 每站返回结果实时刷）</summary><div class="ap-log" id="addProgLog"></div></details>
               </div>
-              <div class="ap-jobs ap-col-b" id="addJobsQ"><div class="aq-none">载入中…</div></div>
+              <div class="ap-jobs" id="addJobsR"><div class="aq-none">载入中…</div></div>
             </section>
-            <section class="ap-panel ap-active">
-              <div class="ap-panel-h">
-                <span class="dot-run pulse"></span>刮削中 <i id="addCntR"></i>
-                <span class="ap-panel-sub" id="apActiveSub">队列空闲</span>
-              </div>
-              <div class="ap-prog"><i id="apProgBar"></i></div>
-              <div class="ap-jobs ap-col-b" id="addJobsR"><div class="aq-none">载入中…</div></div>
+            <!-- 排队中 -->
+            <section class="atx-pane" data-at="wait">
+              <div class="ap-jobs" id="addJobsQ"><div class="aq-none">载入中…</div></div>
             </section>
-            <section class="ap-panel ap-fail">
-              <div class="ap-panel-h">
-                <span class="dot-fail"></span>失败 <i id="addCntF"></i>
-                <span class="ap-panel-act">
-                  <button class="ap-mini" id="addRetryAll2" onclick="__retryAllFailed()" title="所有失败任务逐条重新排队">⟳ 全部重试</button>
-                </span>
-              </div>
-              <div class="ap-jobs ap-col-b" id="addJobsF"><div class="aq-none">载入中…</div></div>
+            <!-- 失败：按原因分组（paintCol 里按 err 文案聚类），每组可整组重试 -->
+            <section class="atx-pane" data-at="fail">
+              <div class="ap-jobs" id="addJobsF"><div class="aq-none">载入中…</div></div>
             </section>
-            <section class="ap-panel ap-hist">
-              <div class="ap-panel-h">
-                <span class="dot-hist"></span>历史记录 <i id="atHistCount"></i>
-                <span class="ap-panel-act">
-                  <button class="ap-mini" id="atHistClear" style="display:none" onclick="addHistClear()" title="清空服务端保存的全部刮削历史">清空</button>
-                </span>
-              </div>
-              <div class="ah-table ap-col-b" id="atHistTable"><div class="ah-empty">加载中…</div></div>
+            <!-- 历史：表格式，先渲染 50 条 + 加载更多 -->
+            <section class="atx-pane" data-at="hist">
+              <div class="atx-hist" id="atHistTable"><div class="ah-empty">加载中…</div></div>
             </section>
           </div>
     </div>
@@ -14471,6 +14598,92 @@ window.addClearFail = function () {
 }
 /* ---------- 刮削历史（服务端常驻）：手动/订阅/扫描的每一次成败都记一条，刷新换设备都在 ---------- */
 var _ADD_HIST = [], _ADD_HIST_AT = 0
+/* ================= 刮削任务：单栏切换 + 失败分组 + 历史分页（2026-12-10 重做） =================
+ * 旧版 4 个并列面板各占 1/4 宽、等高：排队中/刮削中常年空着，一半界面写着「暂无」；
+ * 失败信息是一整段长句，看不出共性；855 条历史一次全渲染进 330px 窄列（6840 个 DOM 节点）。
+ * 现在：一条状态栏 + 分段切换（一次只看一组）+ 失败按原因分组 + 历史先 50 条。 */
+const AT_TABS = ['run', 'wait', 'fail', 'hist']
+function atTab(name, silent) {
+  const box = document.getElementById('addTasks'); if (!box) return
+  const n = AT_TABS.indexOf(name) >= 0 ? name : 'run'
+  box.setAttribute('data-attab', n)
+  const tabs = box.querySelectorAll('.atx-tab')
+  for (let i = 0; i < tabs.length; i++) tabs[i].classList.toggle('on', tabs[i].getAttribute('data-at') === n)
+  if (!silent) window.__atUserPicked = true
+  try { localStorage.setItem('javpaco.attab', n) } catch (_) {}
+  if (n === 'hist') { try { addHistLoad() } catch (_) {} }
+}
+window.atTab = atTab
+/* 失败原因 → { kind, label, why, chips }
+ * 服务端 err 是「没拿到元数据（被反爬拦截 7 个站、站内没有这个番号 1 个站、其他原因 1 个站）。站点在拦爬虫：…」
+ * 这句话里真正有用的是三个计数，句子本身放进 title。 */
+function atFailGroup(err) {
+  const s = String(err || '')
+  const num = re => { const m = s.match(re); return m ? Number(m[1]) : 0 }
+  const catchN = num(/被反爬拦截\s*(\d+)\s*个站/)
+  const missN = num(/站内没有这个番号\s*(\d+)\s*个站/)
+  const otherN = num(/其他原因\s*(\d+)\s*个站/)
+  const chips = []
+  if (catchN) chips.push({ k: 'b', t: '拦截 ' + catchN })
+  if (missN) chips.push({ k: '', t: '没收录 ' + missN })
+  if (otherN) chips.push({ k: 'r', t: '其他 ' + otherN })
+  let kind = 'other'
+  if (/已手动停止|手动停止|已停止|已取消/.test(s) && !/元数据/.test(s)) kind = 'stop'
+  else if (catchN) kind = 'catch'
+  else if (missN) kind = 'miss'
+  else if (otherN) kind = 'other'
+  /* 「所有站点都未能获取到…（可能被站点反爬或番号不存在）」是**给不出结论**的那种：
+   * 老记录里没有分站计数，硬塞进「被反爬拦截」会让分组标题和行内原因互相矛盾。 */
+  else if (/都未能获取到|都没有返回|没有拿到元数据/.test(s)) kind = 'unknown'
+  else if (/反爬|拦截|403|429|cloudflare/i.test(s)) kind = 'catch'
+  else if (/没有收录|不存在|没找到|not\s*found/i.test(s)) kind = 'miss'
+  const META = {
+    catch: { label: '被反爬拦截', why: '站点在拦爬虫 —— 换数据源、过一会儿再试，或直接粘贴详情页网址' },
+    miss: { label: '站内没收录', why: '所有数据源都查不到这个番号 —— 可能还没被收录，或番号写错' },
+    stop: { label: '手动停止', why: '刮到一半被手动停了 —— 要的话点重试接着刮' },
+    unknown: { label: '未给出结果', why: '各站点都没返回结果 —— 可能被拦、也可能没收录，先重试一次看看' },
+    other: { label: '其他原因', why: '详情页解析失败 / 超时 —— 多为源站改版' }
+  }
+  /* 行内只留一句人话：去掉番号与括号里的计数（番号在左边已经显示、计数已经变成胶囊），
+   * 只保留第一句 —— 后面那句「可尝试直接粘贴详情页网址」属于动作建议，分组标题里已经说了。 */
+  let brief = s.replace(/「[^」]*」/g, '')
+    .replace(/（[^）]*）/g, '')
+    .split('。')[0]
+    .replace(/^[，、：\s]+/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!brief) brief = '未拿到元数据'
+  if (brief.length > 30) brief = brief.slice(0, 29) + '…'
+  return { kind: kind, label: META[kind].label, why: META[kind].why, chips: chips, brief: brief }
+}
+window.__atFailGroup = atFailGroup
+/* 历史：先渲染 50 条，点一次多 50 条 */
+const AT_HIST_PAGE = 50
+let _atHistShown = AT_HIST_PAGE
+function atHistMore() { _atHistShown += AT_HIST_PAGE; addHistRender() }
+window.atHistMore = atHistMore
+/* 整组重试：paintCol 会把每组番号放进 __atFailRows[kind]，这里逐条重新排队。
+ * 不逐条弹确认（那会连弹 N 次），点一次问一次，然后按 220ms 间隔打服务端。 */
+window.__atRetryGroup = async function (kind) {
+  const by = window.__atFailRows || {}
+  const list = by[kind] || []
+  const NAME = { catch: '被反爬拦截', miss: '站内没收录', other: '其他原因' }
+  if (!list.length) { try { libToast('这组里没有待重试的任务') } catch (_) {} return }
+  if (!(await jpConfirm('把「' + (NAME[kind] || kind) + '」这组 ' + list.length + ' 条重新排队？\n会先清掉它们已有的离线数据后重刮。', '重试 ' + list.length + ' 条', '取消'))) return
+  let okN = 0, badN = 0
+  for (let i = 0; i < list.length; i++) {
+    try {
+      const r = await (await fetch('/api/scrape/history', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'retry', code: list[i].code, via: list[i].via || '手动' })
+      })).json()
+      if (r && r.ok) okN++; else badN++
+    } catch (_) { badN++ }
+    await new Promise(r => setTimeout(r, 220))
+  }
+  try { libToast('已重新排队 ' + okN + ' 条' + (badN ? '，失败 ' + badN + ' 条' : '')) } catch (_) {}
+  try { (window.__taskPoll || function () {})() } catch (_) {}
+}
 function addHistLoad(force) {
   const box = document.getElementById('atHistTable'); if (!box) return
   if (!force && Date.now() - _ADD_HIST_AT < 2500) return
@@ -14478,56 +14691,67 @@ function addHistLoad(force) {
   fetch('/api/scrape/history?limit=1000000', { cache: 'no-store' }).then(r => r.json()).then(d => {
     if (!d || !d.ok) return
     _ADD_HIST = d.list || []
-    const c = document.getElementById('atHistCount')
-    /* 2026-10-15：历史记录移入看板第 4 列后，计数显示在面板头部（窄），
-     * 原来那句「共 N 条（服务端保存，重启不丢）」会把标题挤变形 → 精简成「N 条」。 */
-    if (c) c.textContent = d.total ? d.total + ' 条' : ''
-    const b = document.getElementById('atHistClear'); if (b) b.style.display = d.total ? '' : 'none'
+    const c = document.getElementById('atNHist')
+    /* 计数挂在「历史」tab 的角标上（旧版塞在面板标题里，窄列会把标题挤变形） */
+    if (c) c.textContent = String(d.total || _ADD_HIST.length || 0)
+    /* 只有条数真的变了（新刮完 / 清空）才回到第一页；
+     * 否则每次刷新都重置，用户点过的「加载更多」会被悄悄收回去。 */
+    try {
+      if (window.__atHistTotal !== d.total) { _atHistShown = AT_HIST_PAGE; window.__atHistTotal = d.total }
+    } catch (_) {}
     addHistRender()
   }).catch(() => {
     /* 取不到历史时给出明确文案，别让「加载中…」一直挂着 */
     if (box) box.innerHTML = '<div class="ah-empty">历史读取失败 · 本地服务未响应</div>'
   })
 }
+/* 历史渲染：表格 + 先 50 条（旧版把 855 条一次性塞进 330px 窄列，6840 个 DOM 节点） */
 function addHistRender() {
   const box = document.getElementById('atHistTable'); if (!box) return
-  if (!_ADD_HIST.length) { box.innerHTML = '<div class="ah-empty">还没有记录。左边排队刮的、订阅自动入库的、扫描自动刮的，每一次成败都会记在这里。</div>'; return }
-  box.innerHTML = _ADD_HIST.map((h, i) => {
-    const via = h.via || '手动'
-    const st = h.state === 'queued' ? '<span class="ah-badge-q">排队中</span>'
-      : h.ok ? '<span class="ah-ok">成功</span>' : '<span class="ah-fail" title="' + libEsc(h.err || '失败') + '">失败</span>'
-    /* 显示「图片来源网站」而非元数据来源：优先用服务端记下的 imgSrc（海报/主图实际取自的站点），没有就退回 h.src。
-     * 旧记录里图源写的是「dmm 图床」/新写入的是「DMM」，统一显示成 DMM。
-     * tdImgSrcLabel 由文末补丁块定义（window 上），首屏可能还没挂上 → 兜底做一次同样的归一。 */
-    const _queued = h.state === 'queued'
-    const _rawSrc = _queued ? '等待刮削' : h.ok ? (h.imgSrc || h.src || '—') : String(h.err || '失败')
-    const imgSrcRaw = h.ok
-      ? ((typeof tdImgSrcLabel === 'function') ? tdImgSrcLabel(_rawSrc) : (/dmm/i.test(_rawSrc) ? 'DMM' : _rawSrc))
-      : _rawSrc
-    const srcKey = imgSrcRaw.toLowerCase().replace(/\s.*/, '')
-    const srcTpl = SITE_SEARCH[srcKey]
-    const srcUrl = srcTpl ? srcTpl.replace('{code}', encodeURIComponent(h.code)) : ''
-    const srcHtml = h.ok
-      ? (srcUrl
-          ? '<a class="ah-src-btn" href="' + libEsc(srcUrl) + '" target="_blank" rel="noopener" title="在新标签页打开 ' + libEsc(imgSrcRaw) + ' 的番号页（图片来源）">' + libEsc(imgSrcRaw) + '</a>'
-          : '<span class="ah-src">' + libEsc(imgSrcRaw) + '</span>')
-      : '<span class="ah-src">' + libEsc(imgSrcRaw) + '</span>'
-    const tm = h.at ? new Date(h.at) : null
-    const p2 = n => String(n).padStart(2, '0')
-    /* 历史列移入看板后变窄：显示「MM-DD HH:mm」（省掉秒），完整时间放 title 里悬停看 */
-    const tfull = tm ? p2(tm.getMonth() + 1) + '-' + p2(tm.getDate()) + ' ' + p2(tm.getHours()) + ':' + p2(tm.getMinutes()) + ':' + p2(tm.getSeconds()) : ''
-    const tstr = tm ? p2(tm.getMonth() + 1) + '-' + p2(tm.getDate()) + ' ' + p2(tm.getHours()) + ':' + p2(tm.getMinutes()) : ''
+  const total = _ADD_HIST.length
+  if (!total) { box.innerHTML = '<div class="ah-empty">还没有记录。排队刮的、订阅自动入库的、扫描自动刮的，每一次成败都会记在这里。</div>'; return }
+  const p2 = n => String(n).padStart(2, '0')
+  const now = new Date(), today0 = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const when = t => {
+    if (!t) return '—'
+    const d = new Date(t)
+    const hm = p2(d.getHours()) + ':' + p2(d.getMinutes())
+    if (t >= today0) return hm
+    return p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + hm
+  }
+  const shown = _ADD_HIST.slice(0, _atHistShown)
+  const rows = shown.map(h => {
+    const queued = h.state === 'queued'
+    const st = queued ? '<span class="atx-pill q">排队中</span>'
+      : h.ok ? '<span class="atx-pill ok">成功</span>' : '<span class="atx-pill bad">失败</span>'
+    /* 数据源（图表来源站）：老记录可能写「dmm 图床」，统一成 DMM */
+    let src = queued ? '等待刮削' : h.ok ? (h.imgSrc || h.src || '—') : ''
+    if (h.ok && /dmm/i.test(src)) src = 'DMM'
+    const key = String(src).toLowerCase().replace(/\s.*/, '')
+    const tpl = (typeof SITE_SEARCH !== 'undefined') ? SITE_SEARCH[key] : null
+    const srcCell = !src ? '<span class="c-dim">—</span>'
+      : tpl && h.ok
+        ? '<a class="c-dim" href="' + libEsc(tpl.replace('{code}', encodeURIComponent(h.code))) + '" target="_blank" rel="noopener" onclick="event.stopPropagation()">' + libEsc(src) + '</a>'
+        : '<span class="c-dim">' + libEsc(src) + '</span>'
     const tip = h.ok
-      ? ('图片来源：' + imgSrcRaw + (h.src && h.src !== imgSrcRaw ? '（元数据：' + h.src + '）' : '') + (h.dur ? ' · 用时 ' + Math.round(h.dur / 1000) + 's' : ''))
+      ? ('图片来源：' + src + (h.src && h.src !== src ? '（元数据：' + h.src + '）' : '') + (h.dur ? ' · 用时 ' + Math.round(h.dur / 1000) + 's' : ''))
       : (h.err || '失败')
-    return '<div class="ah-row' + (h.ok ? '' : ' fail') + '" title="' + libEsc(tip) + '" onclick="openTaskDetail(\'' + libEsc(h.code) + '\',' + (h.at || 0) + ')">' +
-      '<span class="ah-idx">' + (_ADD_HIST.length - i) + '</span>' +
-      '<span class="ah-code">' + libEsc(h.code) + '</span>' + st +
-      srcHtml +
-      '<span class="ah-via' + (via === '手动' ? '' : ' sub') + '">' + libEsc(via) + '</span>' +
-      '<span class="ah-time" title="' + libEsc(tfull) + '">' + tstr + '</span>' +
-      '<button class="ah-del" title="删除这一条：删掉它产生的刮削文件和番号文件夹，并从历史移除" onclick="event.stopPropagation();__taskRemove(\'' + libEsc(h.code) + '\',' + (h.at || 0) + ')">🗑</button></div>'
+    return '<tr title="' + libEsc(tip) + '" onclick="openTaskDetail(\'' + libEsc(h.code) + '\',' + (h.at || 0) + ')">'
+      + '<td class="c-dim">' + when(h.at) + '</td>'
+      + '<td class="c-code">' + libEsc(h.code) + '</td>'
+      + '<td>' + st + '</td>'
+      + '<td class="hide-m">' + srcCell + '</td>'
+      + '<td class="hide-m c-dim">' + libEsc(h.via || '手动') + '</td>'
+      + '<td class="c-dim hide-m">' + (h.dur ? (h.dur / 1000).toFixed(1) + 's' : '—') + '</td>'
+      + '<td><button class="atx-del" title="删除这一条：删掉它产生的刮削文件和番号文件夹，并从历史移除"'
+      + ' onclick="event.stopPropagation();__taskRemove(\'' + libEsc(h.code) + '\',' + (h.at || 0) + ')">🗑</button></td>'
+      + '</tr>'
   }).join('')
+  const left = total - shown.length
+  box.innerHTML = '<table class="atx-ht"><thead><tr>'
+    + '<th>时间</th><th>番号</th><th>结果</th><th class="hide-m">数据源</th><th class="hide-m">来源</th><th class="hide-m">用时</th><th></th>'
+    + '</tr></thead><tbody>' + rows + '</tbody></table>'
+    + (left > 0 ? '<div class="atx-more"><button onclick="atHistMore()">还有 ' + left + ' 条 · 加载更多</button></div>' : '')
 }
 window.addHistClear = async function () {
   if (!(await jpConfirm('清空全部刮削历史？（只清记录，不动已入库的影片）', '清空', '取消'))) return
@@ -24074,36 +24298,96 @@ window.setAutoDlMax = async function () {
     var n = maxLen || 20
     return s.length > n ? s.slice(0, n - 1) + '…' : s
   }
+  /* 任务行：三个 pane 共用一套。操作按钮**常驻**而不是悬停才出现 ——
+     触屏没有 hover，旧版行内的 ⟳/🗑 在手机上永远点不到，等于没有。 */
+  function atRowHtml(r) {
+    var st = String(r.state || '')
+    var badge = '<span class="ap-via v-' + esc(viaShort(r.via)) + '">' + esc(viaShort(r.via)) + '</span>'
+    var info = (window.__atFailGroup && st === 'fail')
+      ? window.__atFailGroup(r.err)
+      : { chips: [], why: '', brief: String(r.msg || '') }
+    var chips = ''
+    if (info.chips && info.chips.length) {
+      chips = '<span class="atx-chips">' + info.chips.map(function (c) {
+        return '<b class="atx-chip ' + c.k + '">' + esc(c.t) + '</b>'
+      }).join('') + '</span>'
+    }
+    var msgTxt = st === 'fail' ? String(info.brief || r.err || '失败') : String(r.msg != null ? r.msg : '')
+    var rightTxt = r.right ? String(r.right) : (r.at ? ago(r.at) : '')
+    var right = rightTxt ? '<span class="ap-r" title="' + esc(rightTxt) + '">' + esc(shortPhase(rightTxt, 12)) + '</span>' : ''
+    var ops = '<span class="ops">'
+    if (st === 'wait') {
+      ops += '<button class="atx-op" title="提到队首：下一部就刮它（其余番号顺序不变）" onclick="event.stopPropagation();__taskFront(\'' + r.code + '\')">↑ 队首</button>'
+    }
+    ops += '<button class="atx-op" title="看这条的刮削结果与站点明细" onclick="event.stopPropagation();openTaskDetail(\'' + esc(r.code) + '\',' + (r.at || 0) + ')">详情</button>'
+    if (st !== 'run') {
+      ops += '<button class="atx-op primary" title="重新刮削这条（会先清掉它已有的离线数据）" onclick="event.stopPropagation();__taskRetry(\'' + r.code + '\',\'' + esc(r.via || '') + '\')">重试</button>'
+      ops += '<button class="atx-op danger" title="删除这条任务线：删掉它产生的离线数据文件，并从历史里移除" onclick="event.stopPropagation();__taskRemove(\'' + r.code + '\',' + (r.at || 0) + ')">🗑</button>'
+    }
+    ops += '</span>'
+    return '<div class="ap-job ' + esc(st) + '" data-code="' + esc(r.code) + '" data-via="' + esc(r.via || '') + '"'
+      + (r.at ? ' data-at="' + r.at + '"' : '') + ' title="' + esc(r.err || r.msg || '') + '">'
+      + '<span class="cd">' + esc(r.code) + '</span>' + badge + chips
+      + '<em class="msg">' + esc(msgTxt) + '</em>' + right + ops + '</div>'
+  }
+  /* 失败面板：按原因分组（反爬 / 没收录 / 其他），每组带「整组重试」 */
+  function paintFail(box, rows) {
+    if (!rows.length) {
+      if (box.getAttribute('data-pc') !== 'none') { box.innerHTML = '<div class="ap-none">没有失败的任务</div>'; box.setAttribute('data-pc', 'none') }
+      window.__atFailRows = {}
+      return
+    }
+    var ORDER = ['catch', 'miss', 'unknown', 'stop', 'other'], g = {}
+    rows.forEach(function (r) {
+      var k = window.__atFailGroup(r.err).kind
+      ;(g[k] = g[k] || []).push(r)
+    })
+    var byKind = {}
+    ORDER.forEach(function (k) { if (g[k]) byKind[k] = g[k].map(function (r) { return { code: r.code, via: r.via } }) })
+    window.__atFailRows = byKind
+    /* 每组先铺 10 条：我刚刚才因为「855 条历史一次全渲染」重做这块，
+     * 209 条失败全铺出来就是同一个毛病（本地实测 127 条失败时 DOM 直接爆）。 */
+    var CAP = 10
+    window.__atFailExpand = window.__atFailExpand || {}
+    var html = ORDER.filter(function (k) { return g[k] && g[k].length }).map(function (k) {
+      var meta = window.__atFailGroup(g[k][0].err)
+      var all = g[k], shown = window.__atFailExpand[k] ? all : all.slice(0, CAP)
+      return '<div class="atx-group">'
+        + '<div class="atx-group-h">'
+        + '<span class="atx-tag ' + k + '">' + esc(meta.label) + '</span>'
+        + '<span class="atx-why">' + esc(meta.why) + '</span>'
+        + '<button class="atx-group-btn" onclick="__atRetryGroup(\'' + k + '\')">整组重试 ' + all.length + '</button>'
+        + '</div>'
+        + shown.map(atRowHtml).join('')
+        + (all.length > shown.length
+            ? '<div class="atx-more" style="border-top:0"><button onclick="window.__atFailExpand[\'' + k + '\']=1;window.__taskPoll&&window.__taskPoll()">展开其余 ' + (all.length - shown.length) + ' 条</button></div>'
+            : '')
+        + '</div>'
+    }).join('')
+    /* 和另外两个 pane 一样做内容比对：2.5s 一次的轮询如果每次都重刷 innerHTML，
+     * 组内的「展开其余」和滚动位置都会被拽回去，看起来就是一跳一跳。 */
+    if (box.getAttribute('data-pc') !== html) { box.innerHTML = html; box.setAttribute('data-pc', html) }
+  }
   function paintCol(boxId, cntId, rows, emptyTxt) {
     var box = document.getElementById(boxId), cnt = document.getElementById(cntId)
     if (!box) return
+    /* 进行中面板里 paintScrapeDetail 已经插了一张带站点明细的详情卡（#scrapeDetail），
+     * 同番号再列一行就是纯重复 —— 上一轮留下的卡还在 DOM 里，按它的番号把这一行剔掉。 */
+    if (boxId === 'addJobsR') {
+      var sdEl = document.querySelector('#scrapeDetail .sd-code')
+      var sdCode = sdEl ? String(sdEl.textContent || '').trim() : ''
+      if (sdCode) rows = rows.filter(function (r) { return String(r.code || '') !== sdCode })
+    }
     if (cnt) cnt.textContent = rows.length ? rows.length + ' 条' : ''
-    /* 内容没变就不重建 DOM：避免每 2.5s 轮询把整列 innerHTML 重刷一次导致的「一闪一闪」。
-     * 只在行数/内容真正变化时（如某条进度更新、新增/移除任务）才重绘。 */
+    if (boxId === 'addJobsF') { paintFail(box, rows); bindJobClicks(box); return }
+    /* 详情卡本身就是「正在刮」的证据：它把唯一那条剔除后，别再写「当前没有正在刮的任务」 */
+    if (boxId === 'addJobsR' && !rows.length && document.getElementById('scrapeDetail')) {
+      if (box.getAttribute('data-pc') !== 'has-sd') { box.innerHTML = ''; box.setAttribute('data-pc', 'has-sd') }
+      return
+    }
+    /* 内容没变就不重建 DOM：避免每 2.5s 轮询把整列 innerHTML 重刷一次导致的「一闪一闪」。 */
     var html = !rows.length ? '<div class="ap-none">' + esc(emptyTxt) + '</div>'
-      : rows.map(function (r) {
-      var badge = '<span class="ap-via v-' + esc(viaShort(r.via)) + '">' + esc(viaShort(r.via)) + '</span>'
-      /* 站点明细（phase）单独成 msg 列：窄面板里「抓取 javdb/javlibrary/javbus 45%」这类整串
-         会把行撑出去，这里压缩成「抓取 javdb 等 3 站」，百分比单独放右侧 ap-r，完整文字进 title。 */
-      var msgTxt = r.msg != null ? String(r.msg) : String(r.err || r.right || '')
-      var rightTxt = r.right ? String(r.right) : (r.at ? ago(r.at) : '')
-      var right = rightTxt ? '<span class="ap-r" title="' + esc(rightTxt) + '">' + esc(shortPhase(rightTxt)) + '</span>' : ''
-      /* 失败行：原因放宽（它有独占的第二行 + CSS 两行截断），其它行仍按 20 字压 */
-      var msgShown = shortPhase(msgTxt, String(r.state || '') === 'fail' ? 140 : 20)
-      return '<div class="ap-job ' + esc(r.state || '') + '" data-code="' + esc(r.code) + '" data-via="' + esc(r.via || '') + '"'
-        + (r.at ? ' data-at="' + r.at + '"' : '') + '>'
-        + '<span class="cd">' + esc(r.code) + '</span>' + badge
-        + '<em class="msg" title="' + esc(msgTxt) + '">' + esc(msgShown) + '</em>' + right
-        + '<span class="ops">'
-        /* 排队中的任务：提到队首（后端一直支持 action:'front'，前端从来没给过入口，
-         * 想先刮某部只能把它前面的全删掉重排）。 */
-        + (String(r.state || '') === 'wait'
-            ? '<button class="ap-op" title="提到队首：下一部就刮它（其余番号顺序不变）" onclick="event.stopPropagation();__taskFront(\'' + r.code + '\')">↑</button>'
-            : '')
-        + '<button class="ap-op" title="重新刮削这条（会先清掉它已有的离线数据）" onclick="event.stopPropagation();__taskRetry(\'' + r.code + '\',\'' + r.via + '\')">⟳</button>'
-        + '<button class="ap-op danger" title="删除这条任务线：删掉它产生的离线数据文件，并从历史里移除" onclick="event.stopPropagation();__taskRemove(\'' + r.code + '\',' + (r.at || 0) + ')">🗑</button>'
-        + '</span></div>'
-    }).join('')
+      : rows.map(atRowHtml).join('')
     if (box.getAttribute('data-pc') !== html) { box.innerHTML = html; box.setAttribute('data-pc', html) }
     bindJobClicks(box)
   }
@@ -24497,6 +24781,41 @@ window.setAutoDlMax = async function () {
       paintCol('addJobsR', 'addCntR', runRows, '当前没有正在刮的任务')
       paintCol('addJobsF', 'addCntF', failRows, '没有失败的任务')
 
+      /* 分段 tab 的计数 + 顶部状态 —— 新界面的主信息位都在这里 */
+      try {
+        var setN = function (id, n, cls) {
+          var e = document.getElementById(id); if (!e) return
+          e.textContent = String(n)
+          if (cls) e.classList.toggle('has', n > 0)
+        }
+        setN('atNRun', runRows.length, 'run')
+        setN('atNWait', waitRows.length)
+        setN('atNFail', failRows.length, 'bad')
+        var stEl = document.getElementById('atxState'), dotEl = document.getElementById('atxDot')
+        if (stEl) {
+          stEl.textContent = runRows.length
+            ? ('正在刮 ' + runRows[0].code + (runRows.length > 1 ? ' 等 ' + runRows.length + ' 部' : '') + (qd.paused ? ' · 暂停取新任务' : ''))
+            : (qd.paused ? '已暂停' : (waitRows.length ? '等待 ' + waitRows.length + ' 部开工' : '队列空闲'))
+        }
+        if (dotEl) dotEl.className = 'atx-dot' + (runRows.length ? ' run' : (qd.paused ? ' paused' : ''))
+        /* 顶部「重试全部失败」只在真有失败时出现，并把条数写在按钮上 */
+        var rab = document.getElementById('atxRetryAll')
+        if (rab) {
+          rab.style.display = failRows.length ? '' : 'none'
+          rab.textContent = '⟳ 重试全部失败（' + failRows.length + '）'
+        }
+        /* 首次进入按内容自动落位；用户手动点过 tab 就不再抢 */
+        if (!window.__atInitDone) {
+          window.__atInitDone = 1
+          if (!window.__atUserPicked) {
+            var savedTab = ''
+            try { savedTab = localStorage.getItem('javpaco.attab') || '' } catch (_) {}
+            var pick = savedTab || (runRows.length ? 'run' : (waitRows.length ? 'wait' : (failRows.length ? 'fail' : 'hist')))
+            if (window.atTab) window.atTab(pick, true)
+          }
+        }
+      } catch (_) {}
+
       /* 三列面板头：各自计数 + 刮削中面板的状态子标题 + 呼吸灯 */
       try {
         var actN = waitRows.length + runRows.length
@@ -24604,7 +24923,7 @@ window.setAutoDlMax = async function () {
       if (!document.getElementById('scrapeDetailStyle')) {
         var st = document.createElement('style'); st.id = 'scrapeDetailStyle'
         st.textContent = [
-          '#scrapeDetail.sd-card{background:rgba(76,194,255,.08);border:1px solid rgba(76,194,255,.30);',
+          '#scrapeDetail.sdx-card{background:rgba(76,194,255,.08);border:1px solid rgba(76,194,255,.30);',
           '  border-radius:10px;padding:9px 11px;margin-bottom:8px;font-size:12px;color:var(--text);}',
           '#scrapeDetail .sd-h{display:flex;align-items:center;gap:7px;font-weight:600;margin-bottom:6px;}',
           '#scrapeDetail .sd-code{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
@@ -24621,7 +24940,7 @@ window.setAutoDlMax = async function () {
       }
       host = document.createElement('div')
       host.id = 'scrapeDetail'
-      host.className = 'sd-card'
+      host.className = 'sdx-card'
       host.innerHTML = '<div class="sd-h"><span class="sd-code"></span><span class="sd-via"></span></div>' +
         '<div class="sd-bar"><i></i></div><div class="sd-phase"></div>' +
         '<details class="sd-logwrap" open><summary>站点明细（实时刷新）</summary><div class="sd-log"></div></details>'
