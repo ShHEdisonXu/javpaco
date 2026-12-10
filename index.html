@@ -8835,8 +8835,12 @@ function lbSearchText(x) {
   const idx = lbActorIdx()
   /* 标签与类别也进搜索文本：搜「中字」「4K」「巨乳」「人妻」是自然行为，
    * 以前这些词只在筛选胶囊里能点，搜索框输入一律 0 结果。
-   * x.tags 是入库时探测好的现成字段，直接 join，不在这里跑 lbTagsOf 那串正则。 */
-  const parts = [x.code, x.title, x.scrapeTitle,
+   * 用 lbTagsOf 而不是只看 x.tags —— 实测线上 1337 部里 x.tags 只有 5 部有值，
+   * 而 lbTagsOf 能从标题/路径推出来 777 部（合集 160 / VR 240 / 单体 598 / 破解 5…）。
+   * 首次建缓存时多跑 1337 次正则（约几十毫秒），之后全部命中缓存。 */
+  let tg = ''
+  try { tg = lbTagsOf(x).join(' ') } catch (_) {}
+  const parts = [x.code, x.title, x.scrapeTitle, tg,
     (x.tags || []).join(' '), (x.genres || []).join(' ')]
   ;(x.actors || []).forEach(n => {
     parts.push(n)
