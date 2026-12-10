@@ -10587,11 +10587,14 @@ function lbRenderWall() {
 }
 /* 「显示更多」按钮 HTML：到 DOM 上限后换成「仍要继续」的二次确认文案 */
 const LB_PAGE = 120      // 每次追加张数（原 60，万部级一次给足）
-const LB_DOM_MAX = 1200  // 影片墙 DOM 上限：1 万张全铺 = 25 万节点全页遭殃；超了给二次确认
+/* 影片墙 DOM 上限：1 万张全铺 = 25 万节点全页遭殃；超了给二次确认。
+ * 手机上降到 600：两列每屏 6 张，600 张 = 100 屏，够翻到手软，
+ * 而 1200 张在手机上就是 3.6 万节点常驻，低端机滚动会掉帧。 */
+const LB_DOM_MAX = () => (window.innerWidth <= 900 ? 600 : 1200)
 function lbMoreBtnHtml(total, shown) {
   const rest = total - shown
   if (rest <= 0) return ''
-  if (!LB.forceMore && shown >= LB_DOM_MAX)
+  if (!LB.forceMore && shown >= LB_DOM_MAX())
     return `<button class="lb-more" onclick="lbForceMore()">已显示 ${shown.toLocaleString()} 部（流畅上限）· 仍要加载全部 ${total.toLocaleString()} 部</button>`
   return `<button class="lb-more" onclick="lbMore()">显示更多（还有 ${rest.toLocaleString()} 部）</button>`
 }
@@ -10614,6 +10617,31 @@ function lbWallAppend() {
 }
 window.lbMore = () => { LB.shown += LB_PAGE; lbWallAppend() }
 window.lbForceMore = () => { LB.forceMore = true; LB.shown += LB_PAGE; lbWallAppend() }
+/* 无限滚动：滚到接近底部自动追加下一批。
+ * 原来 1364 部要手点「显示更多」12 次才看得完，且每次都要先滚到页面最底 —— 浏览基本没法用。
+ * 到 LB_DOM_MAX（桌面 1200 / 手机 600）就停，保留「仍要加载全部」的二次确认入口，不擅自铺满 25 万节点。
+ * capture: true 是必需的：listPage 自己也是滚动容器，scroll 不冒泡，冒泡阶段收不到。 */
+let _lbAutoBusy = false
+function lbAutoMoreCheck() {
+  if (_lbAutoBusy) return
+  if (location.hash !== '#/lib') return
+  const wall = document.getElementById('lbWallIn')
+  const grid = wall && wall.querySelector('.lb-grid, .lb-list')
+  if (!grid) return
+  const rendered = grid.children.length
+  let total = 0
+  try { total = lbHits().length } catch (_) { return }
+  if (rendered >= total) return
+  if (!LB.forceMore && rendered >= LB_DOM_MAX()) return
+  if (grid.getBoundingClientRect().bottom - window.innerHeight > 900) return
+  _lbAutoBusy = true
+  setTimeout(() => {
+    _lbAutoBusy = false
+    LB.shown = Math.min(Math.max(LB.shown, rendered) + LB_PAGE, LB.forceMore ? 1e9 : LB_DOM_MAX())
+    lbWallAppend()
+  }, 90)
+}
+try { window.addEventListener('scroll', lbAutoMoreCheck, { passive: true, capture: true }) } catch (_) {}
 window.lbPic = () => window.wallToggle()   // 兼容旧调用：横竖切换统一走导航栏的 wallpic 偏好
 window.lbLayout = () => { LBV.layout = LBV.layout === 'list' ? 'grid' : 'list'; lbViewSave(); lbRenderWall() }
 window.lbSetPic = p => { LBV.pic = p; window.wallToggle() }   // 同上（LBV.pic 已废弃，仅为兼容保留）
