@@ -2838,6 +2838,8 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || /^(localh
   /* 「全部重试」是主动作，给一点暖色，和「暂停/清空」这类中性操作区分开 */
   .add-queuebar #aqbRetryAll { color: #ffb3b3; border-color: rgba(255,140,140,.32); background: rgba(255,107,107,.10); }
   .add-queuebar #aqbRetryAll:hover { border-color: rgba(255,140,140,.6); color: #fff; background: rgba(255,107,107,.2); }
+  .add-queuebar #aqbStop { color: #ffd0a0; border-color: rgba(224,166,60,.34); background: rgba(224,166,60,.12); }
+  .add-queuebar #aqbStop:hover { border-color: rgba(224,166,60,.7); color: #fff; background: rgba(224,166,60,.22); }
   /* ⚠ 这里原本是 max-height: 320px —— 两列时代（任务列表在左栏）的遗留限制。
      改成四列看板后，.ap-jobs 同时是 .ap-col-b（flex:1 1 0 撑满面板剩余高度），
      320px 的封顶会让列表只占面板上半截、下面空一大块，看着就像「下方被切掉了」。
@@ -3114,6 +3116,8 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || /^(localh
   @keyframes scpPulse { 0% { box-shadow: 0 0 0 0 rgba(255,178,122,.5) } 70% { box-shadow: 0 0 0 9px rgba(255,178,122,0) } 100% { box-shadow: 0 0 0 0 rgba(255,178,122,0) } }
   .scp.ok .scp-dot { background: #8affc1; animation: none; box-shadow: 0 0 9px rgba(138,255,193,.75); }
   .scp.bad .scp-dot { background: #ff6b6b; animation: none; }
+  /* 手动停止既不是成功也不是失败：用中性黄，别让用户以为刮坏了 */
+  .scp.stopped .scp-dot { background: #e0a63c; animation: none; box-shadow: 0 0 9px rgba(224,166,60,.55); }
   .scp-title { flex: 1; min-width: 0; font-size: 13px; font-weight: 700; color: var(--text);
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .scp-code { font-size: 11.5px; color: var(--text-dim); font-weight: 500; margin-left: 6px; }
@@ -5803,24 +5807,43 @@ window.wallToggle = () => {
  * 不论当前在哪个页面（影片库 / 首页 / 添加页）都能看到后台进程，
  * 避免用户停在影片库时产生「为什么没有任务进程显示、是不是没在补封面」的困惑。 */
 let _navScrapeTimer = 0
+function navScrapePaint(q) {
+  const el = document.getElementById('navScrape')
+  const txt = document.getElementById('navScrapeTxt')
+  if (!el || !txt) return
+  if (!q || !q.ok) { el.hidden = true; return }
+  const acts = (window.jpActiveScrapes ? window.jpActiveScrapes(q) : [])
+  const pending = Number(q.pending || 0)
+  if (!acts.length && !pending && !q.running && !q.scraping) { el.hidden = true; return }
+  const via = q.currentVia || (acts[0] && acts[0].via) || ''
+  const cur = (acts[0] && acts[0].code) || q.current || ''
+  const done = Number(q.done || 0), total = Number(q.total || 0)
+  /* 有任务在跑就写「刮削中」——「已暂停」只对「没任务、也不取新任务」成立 */
+  const prefix = via === '启动' ? '自动补封面' : (acts.length ? '刮削中' : (q.paused ? '刮削已暂停' : '刮削中'))
+  /* 并发时把「等 N 部」摆出来：导航栏一句话就能看出到底在忙几部 */
+  const more = acts.length > 1 ? (' 等 ' + acts.length + ' 部') : ''
+  txt.textContent = prefix + ' ' + (cur || '') + more + (total ? (' · ' + done + '/' + total) : '')
+  el.hidden = false
+  el.title = '后台正在' + (via === '启动' ? '自动补封面' : '刮削') + '：' + (cur || '') + more +
+    (total ? ('（已完成 ' + done + ' / 共 ' + total + '）') : '') +
+    (pending ? ('，另有 ' + pending + ' 部待跑') : '') + '，点此查看详情'
+}
 function navScrapeTick() {
   try {
+    /* 后台标签页不轮询（每 3s 一次 queue 请求，切回来下一轮自动恢复） */
+    if (document.hidden) return
     const el = document.getElementById('navScrape')
     const txt = document.getElementById('navScrapeTxt')
     if (!el || !txt) return
+    /* ★ 2026-12-10：全局 aqPoll 每 2s 已经拉了同一个 /api/scrape/queue，
+     * 这里再独立拉一次等于同一份数据两份请求。改成 2.5s 内的结果直接复用，
+     * 只有缓存过期才自己发（那时 aqPoll 可能不在跑或被节流）。 */
+    const snap = window.__jpQueueLast
+    if (snap && snap.data && snap.data.ok && Date.now() - (snap.at || 0) < 2500) { navScrapePaint(snap.data); return }
     fetch('/api/scrape/queue', { cache: 'no-store' })
       .then(r => r.json()).then(q => {
-        if (!q || !q.ok) { el.hidden = true; return }
-        const busy = q.running || (q.pending > 0) || ((q.runningTasks || []).length) || q.scraping
-        if (!busy) { el.hidden = true; return }
-        const via = q.currentVia || ''
-        const cur = q.current || (q.runningTasks && q.runningTasks[0] && q.runningTasks[0].code) || ''
-        const done = Number(q.done || 0), total = Number(q.total || 0)
-        const prefix = via === '启动' ? '自动补封面' : '刮削中'
-        txt.textContent = prefix + ' ' + (cur || '') + (total ? (' · ' + done + '/' + total) : '')
-        el.hidden = false
-        el.title = '后台正在' + (via === '启动' ? '自动补封面' : '刮削') + '：' + (cur || '') +
-          (total ? ('（已完成 ' + done + ' / 共 ' + total + '）') : '') + '，点此查看详情'
+        window.__jpQueueLast = { at: Date.now(), data: q }
+        navScrapePaint(q)
       }).catch(() => { if (el) el.hidden = true })
   } catch (_) {}
 }
@@ -13159,15 +13182,34 @@ window.scrapeMovie = async function (code, btn) {
     const r0 = await (await fetch('/api/scrape/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) })).json()
     if (!r0.ok) { setTip('✕ ' + (r0.error || '启动失败').slice(0, 24)); scpDone(false, r0.error || '启动失败'); setTimeout(() => setTip('⟳ 刮削'), 3200); return }
     // 轮询多源聚合进度（字段优先级 → 全局序，逐站点抓取合并）
+    /* 2026-12-10 三处收口：
+     * ① 用户把进度卡关掉 = 不想再看，但后台照跑 → 这里停止轮询，别再每 700ms 空转请求；
+     * ② 15 分钟硬上限：服务端状态若因异常一直不翻转，不能无限等下去；
+     * ③ s.code 已经换成别的番号（被新任务顶替 / 服务重启）时**不许**把「不 running」
+     *    当成本部成功 —— 以前这里直接 break 然后 scpDone(true)，会给出假的「刮削完成」。 */
+    const _waitT0 = Date.now()
     while (true) {
       await new Promise(s => setTimeout(s, 700))
+      if (!SCP.el || !SCP.el.isConnected) return
+      if (Date.now() - _waitT0 > 15 * 60 * 1000) { setTip('✕ 超时'); scpDone(false, '等待刮削结果超时（15 分钟）'); return }
       let s = null
       try { s = await (await fetch('/api/scrape/status', { cache: 'no-store' })).json() } catch (_) { continue }
-      if (s.code !== code && s.running) continue
+      if (!s || s.code !== code) {
+        if (s && s.running) continue
+        setTip('✕ 中断')
+        scpDone(false, '任务状态已丢失（可能被其他任务顶替或服务重启）')
+        return
+      }
       setTip('刮削 ' + (s.phase || '') + (s.pct ? ' ' + s.pct + '%' : ''))
       scpPaint(s, code)
       if (!s.running) {
-        if (s.error) { setTip('✕ 失败'); scpDone(false, s.error); setTimeout(() => setTip('⟳ 刮削'), 3600); return }
+        if (s.error) {
+          const stopped = /已手动停止|手动停止/.test(String(s.error))
+          setTip(stopped ? '⏹ 已停止' : '✕ 失败')
+          scpDone(false, s.error)
+          setTimeout(() => setTip('⟳ 刮削'), stopped ? 1200 : 3600)
+          return
+        }
         break
       }
     }
@@ -13251,14 +13293,19 @@ function scpDone(ok, msg) {
   if (!el || !el.isConnected || SCP.done) return
   SCP.done = true
   clearInterval(SCP.timer)
-  el.classList.add(ok ? 'ok' : 'bad')
-  el.querySelector('.scp-bar i').style.width = '100%'
-  el.querySelector('.scp-title').innerHTML = (ok ? '✓ 刮削完成' : '✕ 刮削失败') +
+  /* 用户主动点「停止刮削」后服务端以「已手动停止」收尾 —— 这是用户要的结果，不是失败。
+   * 单独标成中性黄 + 「已停止」，避免满屏红叉让人以为出了故障。 */
+  const stopped = /已手动停止|手动停止|已取消刮削/.test(String(msg || ''))
+  el.classList.add(stopped ? 'stopped' : (ok ? 'ok' : 'bad'))
+  el.querySelector('.scp-bar i').style.width = stopped ? '' : '100%'
+  const title = stopped ? '⏹ 已停止刮削' : (ok ? '✓ 刮削完成' : '✕ 刮削失败')
+  el.querySelector('.scp-title').innerHTML = title +
     '<span class="scp-code">' + libEsc(SCP.code) + '</span>'
   const secs = Math.round((Date.now() - SCP.t0) / 1000)
-  el.querySelector('.scp-phase').textContent = ok
-    ? '用时 ' + secs + ' 秒，详情页已更新'
-    : ('用时 ' + secs + ' 秒 · ' + (msg || '未知原因'))
+  el.querySelector('.scp-phase').textContent = stopped
+    ? ('已按你的指令停止（用时 ' + secs + ' 秒），未写坏数据')
+    : (ok ? '用时 ' + secs + ' 秒，详情页已更新'
+          : ('用时 ' + secs + ' 秒 · ' + (msg || '未知原因')))
   el.querySelector('.scp-btn.stop').style.display = 'none'
   const go = el.querySelector('.scp-btn.go')
   go.style.display = ''
@@ -13277,7 +13324,13 @@ window.scpToggleMin = () => { if (SCP.el) SCP.el.classList.toggle('min') }
 window.scpClose = scpClose
 window.scpStop = async function (btn) {
   if (btn) { btn.disabled = true; btn.textContent = '正在停止…' }
-  try { await fetch('/api/scrape/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }) } catch (_) {}
+  /* ⚠️ 必须带 code：服务端「不带 code = 全部停止」，会把 4 个并发 worker 和手动单跑
+   * 一起掐掉。这张卡只代表 SCP.code 这一部，用户点它只想停这一部、其余照常跑。 */
+  var code = SCP.code || ''
+  try {
+    await fetch('/api/scrape/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: code }) })
+  } catch (_) {}
   if (SCP.el) SCP.el.querySelector('.scp-phase').textContent = '已发出停止指令，等正在跑的那一步收尾…'
 }
 window.scpOpenPanel = function () {
@@ -13923,10 +13976,11 @@ function renderAdd() {
             <span class="aqb-item"><b id="aqbWait">—</b> 待跑</span>
             <span class="aqb-state" id="aqbState">连接中…</span>
             <span class="aqb-sep">·</span>
-            <span class="aqb-item"><b id="aqbDone">—</b> 已完成</span>
+            <span class="aqb-item"><b id="aqbDone">—</b> 已处理</span>
             <span class="aqb-fail" id="aqbFail"></span>
             <span class="aqb-act">
               <button class="aqb-btn" id="aqbRetryAll" onclick="__retryAllFailed()" title="把列表里所有失败任务逐条重新排队（会先清掉它们已有的离线数据）">⟳ 全部重试</button>
+              <button class="aqb-btn stop" id="aqbStop" onclick="aqbStopActive()" style="display:none" title="中止正在刮削的任务；队列里还没开始的番号不受影响">⏹ 停止正在刮的</button>
               <button class="aqb-btn" id="aqbPause" onclick="aqbTogglePause()" title="暂停/继续队列">⏸ 暂停</button>
               <button class="aqb-btn" onclick="aqbClear()" title="清空待跑队列（已入库的不受影响）">清空待跑</button>
             </span>
@@ -23384,6 +23438,7 @@ window.setAutoDlMax = async function () {
     card.className = 'jp-taskcard'
     card.style.display = 'none'
     card.innerHTML = '<div class="jtc-h"><span class="jtc-dot"></span><b class="jtc-code"></b>' +
+      '<button class="jtc-stop" title="停止正在刮削的任务（队列里待跑的不受影响）" onclick="aqbStopActive()" style="display:none">⏹</button>' +
       '<button class="jtc-retry" title="重新刮削这一部" onclick="__taskRetry(this.getAttribute(\'data-code\')||\'\',\'手动\')">⟳</button>' +
       '<button class="jtc-x" title="隐藏（任务还在跑，右下角图标会再出现）">×</button></div>' +
       '<div class="jtc-bar"><i></i></div>' +
@@ -23418,20 +23473,31 @@ window.setAutoDlMax = async function () {
     var hidden = false
     try { hidden = sessionStorage.getItem('javpaco.hideTaskCard') === '1' } catch (_) {}
     var pending = Number(d.pending) || 0
-    var busy = !!sc || pending > 0
+    /* ★ 2026-12-10：并发任务（4 个 worker）以前这里只认 d.scraping（手动单跑），
+     * 队列刮削时全局 SCRAPE 不 running → 卡片显示「排队中 · 待跑 N 部」，
+     * 而实际上 4 部正在刮，进度完全看不见。改用 jpActiveScrapes 合并 runningTasks。 */
+    var acts = window.jpActiveScrapes ? window.jpActiveScrapes(d) : (sc && sc.code ? [sc] : [])
+    var pct = acts.length
+      ? Math.max(2, Math.min(100, Math.round(acts.reduce(function (a, b) { return a + (Number(b.pct) || 0) }, 0) / acts.length)))
+      : 0
+    var busy = acts.length > 0 || pending > 0
     if (!busy || hidden) { c.style.display = 'none'; return }   // 没任务 → 自动消失
     c.style.display = ''
     reparentCard()
-    var pct = sc ? Math.max(2, Math.min(100, Number(sc.pct) || 0)) : 0
     c.querySelector('.jtc-bar i').style.width = pct + '%'
-    c.querySelector('.jtc-code').textContent = sc
-      ? ('刮削中 · ' + sc.code)
+    c.querySelector('.jtc-code').textContent = acts.length
+      ? ('刮削中 · ' + acts[0].code + (acts.length > 1 ? ' 等 ' + acts.length + ' 部' : ''))
       : (d.paused ? '队列已暂停' : '排队中 · 待跑 ' + pending + ' 部')
-    c.querySelector('.jtc-a').textContent = sc
-      ? ((sc.phase || '处理中') + ' ' + pct + '%' + (sc.via ? ' · ' + sc.via : ''))
+    /* 单部 → 阶段 + 百分比 + 来源；多部 → 「番号 45% · 番号 20%」，一眼看清谁在跑 */
+    c.querySelector('.jtc-a').textContent = acts.length
+      ? (acts.length > 1
+          ? acts.slice(0, 3).map(function (a) { return a.code + ' ' + a.pct + '%' }).join(' · ') + (acts.length > 3 ? ' 等' : '')
+          : ((acts[0].phase || '处理中') + ' ' + acts[0].pct + '%' + (acts[0].via ? ' · ' + acts[0].via : '')))
       : (d.paused ? '点「继续队列」恢复' : '等待前面任务完成')
     var bits = []
-    if (d.done) bits.push('已完成 ' + d.done)
+    /* 同上：done 含失败/中止，别写成「已完成」。成功单独标出来。 */
+    if (d.done) bits.push('已处理 ' + d.done)
+    if (d.okN) bits.push('成功 ' + d.okN)
     if (d.fail) bits.push('失败 ' + d.fail)
     bits.push(pending ? ('排队中 ' + pending + ' 部') : '排队中 0')
     c.querySelector('.jtc-b').textContent = bits.join(' · ')
@@ -23450,24 +23516,28 @@ window.setAutoDlMax = async function () {
       list.innerHTML = html
       list.style.display = items.length ? '' : 'none'
     }
-    /* 单个番号刮削中的「实时站点明细」——之前只有页内批量才显示，服务端队列模式下丢了。
-     * 这里从 /api/scrape/status 的 SCRAPE.log 取最近几行补回来。 */
+    /* 实时站点明细：优先用**这一部任务自己的** log（runningTasks 各带一份），
+     * 全局 SCRAPE.log 只在手动单跑时有内容 —— 队列并发时它一直是空的。 */
     var lg = c.querySelector('.jtc-log')
     if (lg) {
-      var lines = (sd && sd.log) || []
-      if (sc && sc.code && lines.length) {
+      var lines = (acts[0] && acts[0].log && acts[0].log.length) ? acts[0].log : ((sd && sd.log) || [])
+      if (acts.length && lines.length) {
         lg.textContent = lines.slice(-4).join('\n')
         lg.style.display = ''
       } else lg.style.display = 'none'
     }
     var rt = c.querySelector('.jtc-retry')
     if (rt) {
-      rt.style.display = sc ? '' : 'none'
-      rt.setAttribute('data-code', sc ? sc.code : '')
-      rt.setAttribute('title', sc ? ('重新刮削「' + sc.code + '」（会先清掉它已有的离线数据）') : '')
+      rt.style.display = acts.length ? '' : 'none'
+      rt.setAttribute('data-code', acts.length ? acts[0].code : '')
+      rt.setAttribute('title', acts.length ? ('重新刮削「' + acts[0].code + '」（会先清掉它已有的离线数据）') : '')
     }
+    /* 停止按钮：有正在刮的才出现，点它只停这些，不动待跑队列 */
+    var stb = c.querySelector('.jtc-stop')
+    if (stb) stb.style.display = acts.length ? '' : 'none'
     var dot = c.querySelector('.jtc-dot')
-    dot.style.cssText = 'width:8px;height:8px;border-radius:50%;flex:0 0 auto;background:' + (d.paused ? '#e8b45a' : (sc ? '#4cc2ff' : '#5ad07a'))
+    dot.style.cssText = 'width:8px;height:8px;border-radius:50%;flex:0 0 auto;background:' +
+      (d.paused ? '#e8b45a' : (acts.length ? '#4cc2ff' : '#5ad07a'))
   }
 
   /* 保证容器里的顺序：离线任务卡在上、刮削卡在下。
@@ -23529,17 +23599,29 @@ window.setAutoDlMax = async function () {
       try { d = await (await fetch('/api/scrape/queue', { cache: 'no-store' })).json() } catch (_) {}
       try { sd = await (await fetch('/api/scrape/status', { cache: 'no-store' })).json() } catch (_) {}
       if (!d || !d.ok) return
+      /* 缓存一份给导航栏 / 停止操作复用：同一份数据不再各拉各的（见 navScrapeTick） */
+      window.__jpQueueLast = { at: Date.now(), data: d }
       var sc = d.scraping
+      /* 并发任务（4 个 worker）要一起算进来：以前这里只看 d.scraping（手动单跑），
+       * 队列刮削时状态条永远写「队列运行中」，看不出到底在刮哪几部、到几成了。 */
+      var acts = window.jpActiveScrapes ? window.jpActiveScrapes(d) : (sc && sc.code ? [sc] : [])
       aqLibSync(d.libSeq || sd.libSeq)   // 必须放在 ensureBar() 之前：不在添加页时下面会提前 return
       renderCard(d, sc, sd)
       orderStack()
       var bar = ensureBar()
       if (!bar) return
       var txt = '入库队列：待跑 ' + (d.pending || 0) + ' 部'
-      txt += sc ? ' · 正在刮 ' + sc.code + '（' + (sc.phase || '处理中') + ' ' + (sc.pct || 0) + '%）'
+      txt += acts.length
+        ? (' · 正在刮 ' + acts[0].code + (acts.length > 1 ? ' 等 ' + acts.length + ' 部' : '') +
+           '（' + (acts[0].phase || '处理中') + ' ' + (acts[0].pct || 0) + '%）')
         : (d.pending ? ' · 队列运行中' : ' · 空闲')
-      txt += ' · 已完成 ' + (d.done || 0) + (d.fail ? '（失败 ' + d.fail + '）' : '')
-      if (d.paused) txt += ' · ⏸ 已暂停'
+      /* 「已处理」而不是「已完成」：done 里含失败与手动停止的。原来停止 4 部后这里写
+       * 「已完成 4」，看着像全成功了，实际那 4 部是被中止的。成功/失败分开列清楚。 */
+      txt += ' · 已处理 ' + (d.done || 0) +
+        (d.okN ? '（成功 ' + d.okN + '）' : '') +
+        (d.fail ? '（失败 ' + d.fail + '）' : '')
+      /* 暂停只表示「不取新任务」，已经在刮的照样跑完 —— 文案别写成「已暂停」让人以为停住了 */
+      if (d.paused) txt += acts.length ? ' · ⏸ 暂停取新任务' : ' · ⏸ 已暂停'
       var info = bar.querySelector('.aq-info')
       if (info && info.textContent !== txt) info.textContent = txt
       var pb = document.getElementById('aqPause'), rb = document.getElementById('aqResume')
@@ -23549,6 +23631,14 @@ window.setAutoDlMax = async function () {
       if (sb) { sb.style.display = sc ? '' : 'none'; if (sc) sb.setAttribute('title', '中止正在刮的「' + sc.code + '」，队列里其余不受影响') }
       var cb = document.getElementById('aqClear')
       if (cb) cb.setAttribute('title', '清掉待跑的 ' + (d.pending || 0) + ' 部（已入库的不受影响）')
+      /* 「停止正在刮的」只在真有人跑时出现，并标出部数 —— 以前这条操作只存在于一段
+       * 永远不会显示的注入代码里（静态 #addQueueBar 已存在，创建分支进不去），等于没有。 */
+      var sbtn = document.getElementById('aqbStop')
+      if (sbtn) {
+        sbtn.style.display = acts.length ? '' : 'none'
+        sbtn.textContent = acts.length ? ('⏹ 停止正在刮的 ' + acts.length + ' 部') : '⏹ 停止正在刮的'
+        sbtn.disabled = !acts.length
+      }
     } catch (e) {
       /* 轮询里的任何异常都不许冒泡成「未处理的异步错误」去打扰用户 */
       try { console.warn('[javpaco] 队列工具条刷新失败', e && e.message) } catch (_) {}
@@ -23556,7 +23646,10 @@ window.setAutoDlMax = async function () {
   }
   window.aqAct = async function (act) {
     if (act === 'clear' && !window.confirm('清空待跑队列？\n队列里还没刮的番号会被丢弃，已经入库的影片不受影响。')) return
-    if (act === 'stop' && !window.confirm('停止正在刮的这一部？\n队列里其余番号会接着跑。')) return
+    /* 注：这条工具条目前不显示（静态 #addQueueBar 已存在，创建分支进不去），
+     * 真正在用的是 aqbTogglePause / aqbClear / aqbStopActive。这里文案改成与行为一致：
+     * 不带 code 调 /api/scrape/stop = 停全部，别再说成「停止这一部」。 */
+    if (act === 'stop' && !window.confirm('停止全部正在刮削的任务？\n队列里还没开始的番号不受影响。')) return
     var url = act === 'stop' ? '/api/scrape/stop' : '/api/scrape/queue'
     try {
       await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: act }) })
@@ -23686,6 +23779,11 @@ window.setAutoDlMax = async function () {
         + '<span class="cd">' + esc(r.code) + '</span>' + badge
         + '<em class="msg" title="' + esc(msgTxt) + '">' + esc(msgShown) + '</em>' + right
         + '<span class="ops">'
+        /* 排队中的任务：提到队首（后端一直支持 action:'front'，前端从来没给过入口，
+         * 想先刮某部只能把它前面的全删掉重排）。 */
+        + (String(r.state || '') === 'wait'
+            ? '<button class="ap-op" title="提到队首：下一部就刮它（其余番号顺序不变）" onclick="event.stopPropagation();__taskFront(\'' + r.code + '\')">↑</button>'
+            : '')
         + '<button class="ap-op" title="重新刮削这条（会先清掉它已有的离线数据）" onclick="event.stopPropagation();__taskRetry(\'' + r.code + '\',\'' + r.via + '\')">⟳</button>'
         + '<button class="ap-op danger" title="删除这条任务线：删掉它产生的离线数据文件，并从历史里移除" onclick="event.stopPropagation();__taskRemove(\'' + r.code + '\',' + (r.at || 0) + ')">🗑</button>'
         + '</span></div>'
@@ -23709,6 +23807,20 @@ window.setAutoDlMax = async function () {
       var at = Number(j.getAttribute('data-at')) || 0
       if (typeof window.openTaskDetail === 'function') window.openTaskDetail(code, at)
     })
+  }
+
+  /* 把排队中的某部提到队首：POST /api/scrape/queue {action:'front', code}。
+   * 只动位置、不重刮、不影响正在跑的任务；返回 pos 直接告诉用户排到第几。 */
+  window.__taskFront = async function (code) {
+    if (!code) return
+    try {
+      var r = await (await fetch('/api/scrape/queue', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'front', code: code })
+      })).json()
+      if (r && r.ok) { toast('已把 ' + code + ' 提到第 ' + (r.pos || 1) + ' 位，下一部就刮它'); __taskPoll() }
+      else toast('置顶失败：' + ((r && r.error) || '未知错误'))
+    } catch (e) { toast('置顶失败：' + (e.message || '网络错误')) }
   }
 
   window.__taskRetry = async function (code, via) {
@@ -23799,7 +23911,47 @@ window.setAutoDlMax = async function () {
     __taskPoll()
   }
 
-  /* ---- 队列状态条的暂停 / 清空 ---- */
+  /* ---- 队列状态条的暂停 / 清空 / 停止正在刮的 ---- */
+  /* 当前正在刮的番号：4 个并发 worker（runningTasks）+ 手动单跑（scraping）。
+   * ⚠️ 队列模式下全局 SCRAPE 永远不 running，只看 d.scraping 会漏掉全部并发任务 ——
+   * 之前右下角任务卡就这么漏的。统一从这里取，去重后给状态条/任务卡/停止操作共用。 */
+  window.jpActiveScrapes = function (d) {
+    var out = [], seen = {}
+    function add(x) {
+      var c = String((x && x.code) || '').toUpperCase()
+      if (!c || seen[c]) return
+      seen[c] = 1
+      out.push({ code: c, via: String((x && x.via) || '手动'), phase: String((x && x.phase) || ''), pct: Number((x && x.pct) || 0), log: (x && x.log) || [] })
+    }
+    try { if (d && d.scraping) add(d.scraping) } catch (_) {}
+    try { ;((d && d.runningTasks) || []).forEach(add) } catch (_) {}
+    return out
+  }
+  /* 停止「正在刮的」：逐个带 code 调 /api/scrape/stop（不带 code = 停全部，会把待跑队列
+   * 之外的并发任务一起掐掉，语义太重）。待跑番号一个不动，已落盘的数据也不受影响。 */
+  window.aqbStopActive = async function () {
+    var d = (window.__jpQueueLast && window.__jpQueueLast.data) || null
+    if (!d || !d.ok) { try { d = await (await fetch('/api/scrape/queue', { cache: 'no-store' })).json() } catch (_) {} }
+    var acts = window.jpActiveScrapes(d)
+    if (!acts.length) { toast('当前没有正在刮削的任务'); return }
+    var codes = acts.map(function (a) { return a.code })
+    var names = codes.slice(0, 4).join('、') + (codes.length > 4 ? ' 等' : '')
+    if (!(await jpConfirm('中止正在刮削的 ' + codes.length + ' 部？\n' + names +
+      '\n\n队列里还没开始的番号不受影响，已入库的数据也不会丢。', '停止 (' + codes.length + ')', '取消'))) return
+    var btn = document.getElementById('aqbStop')
+    if (btn) { btn.disabled = true; btn.textContent = '停止中…' }
+    var okN = 0
+    for (var i = 0; i < codes.length; i++) {
+      try {
+        var r = await (await fetch('/api/scrape/stop', { method: 'POST',
+          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: codes[i] }) })).json()
+        if (r && r.ok) okN++
+      } catch (_) {}
+    }
+    if (btn) { btn.disabled = false; btn.textContent = '⏹ 停止正在刮的' }
+    toast('已对 ' + okN + '/' + codes.length + ' 部发出停止指令，正在收尾…')
+    setTimeout(function () { try { __taskPoll() } catch (_) {} }, 700)
+  }
   var _aqbPaused = false
   window.aqbTogglePause = async function () {
     var act = _aqbPaused ? 'resume' : 'pause'
@@ -24073,10 +24225,12 @@ window.setAutoDlMax = async function () {
         if (elD) elD.textContent = String(qd2)
         if (elF) elF.textContent = qf ? ('（失败 ' + qf + '）') : ''
         if (elS) {
-          elS.textContent = qd.paused ? '已暂停'
-            : runRows.length ? ('刮削中 ' + runRows[0].code)
-            : qw ? '准备中' : '空闲'
-          elS.className = 'aqb-state' + (qd.paused ? ' paused' : runRows.length ? ' busy' : ' idle')
+          /* 并发时标出部数；暂停只停止「取新任务」，已在刮的仍在跑，别只写「已暂停」 */
+          var runN = runRows.length
+          elS.textContent = runN
+            ? ('刮削中 ' + runRows[0].code + (runN > 1 ? ' 等 ' + runN + ' 部' : '') + (qd.paused ? ' · 暂停取新任务' : ''))
+            : (qd.paused ? '已暂停' : (qw ? '准备中' : '空闲'))
+          elS.className = 'aqb-state' + (runN ? ' busy' : (qd.paused ? ' paused' : ' idle'))
         }
         if (elP) elP.textContent = qd.paused ? '▶ 继续' : '⏸ 暂停'
       } catch (_) {}
@@ -24452,6 +24606,9 @@ window.setAutoDlMax = async function () {
     if (okDone) {
       tdToast('✓ ' + _td.code + ' 刮削完成' + (dur ? '（' + Math.round(dur / 1000) + 's）' : ''))
       try { if (typeof loadServerLib === 'function') Promise.resolve().then(loadServerLib).catch(function () {}) } catch (_) {}
+    } else if (/已手动停止|手动停止/.test(String(s.err || ''))) {
+      /* 用户按了停止：这不是故障，别用 ✕ 失败吓人 */
+      tdToast('⏹ ' + _td.code + ' 已停止刮削（未写坏数据，可随时再刮一次）')
     } else {
       tdToast('✕ ' + _td.code + ' 刮削失败：' + (s.err || '任务已结束'))
     }
@@ -24478,8 +24635,9 @@ window.setAutoDlMax = async function () {
     var done = !!L.done
     var okDone = res.state === 'done' ? res.okDone !== false : false
     var pct = Math.max(0, Math.min(100, Number(L.pct) || 0))
+    var wasStopped = /已手动停止|手动停止/.test(String(res.err || ''))
     var ph = done
-      ? (okDone ? '✓ 刮削完成' : (res.state === 'idle' ? '任务已结束' : '✕ 刮削失败'))
+      ? (okDone ? '✓ 刮削完成' : (wasStopped ? '⏹ 已停止' : (res.state === 'idle' ? '任务已结束' : '✕ 刮削失败')))
       : (L.phase || '准备中…')
     var ttl = document.getElementById('tdLiveTitle')
     if (ttl) ttl.innerHTML = (done ? '重新刮削 ' : '正在重新刮削 ') + '<code>' + tdEsc(L.code) + '</code>'

@@ -9535,8 +9535,14 @@ function scOnce(url, opts = {}) {
      * 结果就是整条入库队列被一部片子堵死（DV-1582 卡在「下载图片」近 9 小时，后面排队的 10 部一部都没开工）。
      * 有了守卫，最坏情况只是这部失败，队列继续往下走。 */
     const clearGuard = () => { if (guard) { clearTimeout(guard); guard = null } }
-    const finOK = v => { if (settled) return; settled = true; clearGuard(); rel(); resolve(v) }
-    const finErr = e => { if (settled) return; settled = true; clearGuard(); rel(); reject(e) }
+    /* ★ 中止哨（2026-12-10）：用户点「停止刮削」/ 看门狗判死时，**立刻断开在飞的连接**。
+     * 以前 _dead 只在跳与跳之间查一次，一个源抓取的 deadline 是 120s、图片 70s ——
+     * 实测点停止后界面卡在「正在停止」16 秒以上一动不动（8 个源并发，每个都在等自己的超时）。
+     * 现在每 400ms 查一次，命中就 destroy，收尾通常在 1 秒内。 */
+    let deadTimer = null
+    const clearDead = () => { if (deadTimer) { clearInterval(deadTimer); deadTimer = null } }
+    const finOK = v => { if (settled) return; settled = true; clearGuard(); clearDead(); rel(); resolve(v) }
+    const finErr = e => { if (settled) return; settled = true; clearGuard(); clearDead(); rel(); reject(e) }
     guard = setTimeout(() => finErr(new Error('timeout（守卫超时）')), (Number(opts.deadline) || 45000) + 4000)
     const doReq = () => {
       let deadline = null
@@ -9554,12 +9560,24 @@ function scOnce(url, opts = {}) {
       // 硬性总时限：25s 的 setTimeout 是"空闲超时"，响应慢速细流会不断重置它导致永久挂起
       // （airav/missav 经代理时出现过单请求挂 10+ 分钟），所以再加一个不看重活动的墙钟上限
       deadline = setTimeout(() => { try { rq.destroy(new Error('timeout')) } catch (_) {}; rel() }, opts.deadline || 45000)
+      /* 在飞的这几十条连接也要能被「停止」立刻掐掉（见 clearDead 注释） */
+      if (opts._dead) deadTimer = setInterval(() => {
+        if (!opts._dead()) return
+        clearDead()
+        try { rq.destroy(new Error('任务已中止')) } catch (_) {}
+      }, 400)
       rq.on('error', e => { if (deadline) { clearTimeout(deadline); deadline = null } finErr(e) })
       rq.setTimeout(25000, () => { try { rq.destroy(new Error('timeout')) } catch (_) {}; rel() })
       if (body) rq.write(body)
       rq.end()
     }
-    hostAcquire(u.hostname, hSem, hMax).then(doReq).catch(e => finErr(e))
+    /* ⚠️ 等「每域名并发闸」期间也要能被停止打断：8 源 × 4 部 = 32 个请求抢同一域名的
+     * 4 个名额，排队中的那批以前完全不看 _dead，只能一个个领到名额后才发现要停 ——
+     * 实测点停止后要 10s+ 才收干净。这里拿到名额先复查一次，已停的直接归还名额退出。 */
+    hostAcquire(u.hostname, hSem, hMax).then(() => {
+      if (opts._dead && opts._dead()) { rel(); finErr(new Error('任务已中止')); return }
+      doReq()
+    }).catch(e => finErr(e))
   })
 }
 async function scFetch(url, opts = {}) {
@@ -9576,12 +9594,18 @@ async function scFetch(url, opts = {}) {
     let rs = null
     const tryOnce = (extra) => scOnce(cur, Object.assign({}, opts, extra || {}, hop === 0 ? {} : { method: 'GET', body: '' }))
     for (let i = 0; i < 2; i++) {
-      try { rs = await tryOnce({}); break } catch (e) { mnFetch.lastErr = e.message; await new Promise(s => setTimeout(s, 900 * (i + 1))) }
+      try { rs = await tryOnce({}); break } catch (e) {
+        mnFetch.lastErr = e.message
+        /* 已中止就别再 sleep 后重试了 —— 每跳白等 0.9~1.8s，一部片子十几个跳就是十几秒 */
+        if (opts._dead && opts._dead()) throw new Error('任务已中止')
+        await new Promise(s => setTimeout(s, 900 * (i + 1)))
+      }
     }
     /* javpaco 双通道补丁(2026-09-28)：默认路径（代理 或 白名单直连）整体失败时，
      * 自动换另一条路再试一次：默认走代理的源 → 换直连；默认直连（白名单内，如 missav）
      * 的源 → 强制走代理（绕过白名单）。与 mnGetFollow 的「代理优先+直连兜底」同思路。 */
     if (!rs) {
+      if (opts._dead && opts._dead()) throw new Error('任务已中止')   // 已中止就别再换通道重试
       let alt = null
       try {
         const pv = proxyUrl()
@@ -9929,11 +9953,14 @@ function scMdcToParsed(f, usedUrl) {
   }
 }
 /* 按某数据源的 mdc-ng 规则抓一次 */
-async function scMdcCandidate(code, c, rule) {
+async function scMdcCandidate(code, c, rule, S = SCRAPE) {
   const enc = String(((rule.settings || {}).encoding) || '').toLowerCase()
   const decode = b => enc.includes('8859-1') || enc.includes('latin') ? b.toString('latin1') : b.toString('utf8')
   let logN = 0
-  const log = s => { if (logN++ < 12) scLog(SCRAPE, '  · ' + c.id + '：' + s) }
+  /* ⚠️ 原来这里写死 scLog(SCRAPE, ...)：4 个 worker 并发时，A 部的规则日志会被写进全局
+   * SCRAPE 的 log，前端看到的「站点明细」就成了别部的记录。现在跟随本任务状态 S。 */
+  const log = s => { if (logN++ < 12) scLog(S, '  · ' + c.id + '：' + s) }
+  const dead = () => !!(S && (S.dead || S.stop))
   const res = await Promise.race([
     MDCNG.scrape(c.id, code, async (url, o = {}) => {
       const hdrs = {}
@@ -9941,10 +9968,10 @@ async function scMdcCandidate(code, c, rule) {
       else if (c.cookies) hdrs.cookie = c.cookies
       if (c.ua) hdrs['user-agent'] = c.ua
       if (o.post && o.body) {
-        const r = await scFetch(url, { hdrs, method: 'POST', body: o.body, raw: true })
+        const r = await scFetch(url, { hdrs, method: 'POST', body: o.body, raw: true, _dead: dead })
         return o.wantUrl ? { body: decode(r.buf), url: r.url || url } : decode(r.buf)
       }
-      const r = await scFetch(url, { hdrs, raw: true })
+      const r = await scFetch(url, { hdrs, raw: true, _dead: dead })
       if (o.raw) return { headers: r.headers, body: decode(r.buf) }
       if (o.wantUrl) return { body: decode(r.buf), url: r.url || url }   // 让规则知道跟完跳转的落点
       return decode(r.buf)
@@ -10209,7 +10236,7 @@ async function scTryCandidate(code, c, S = SCRAPE) {
   const rule = MDCNG.ruleFor(c.id)
   if (rule) {
     try {
-      const r = await scMdcCandidate(code, c, rule)
+      const r = await scMdcCandidate(code, c, rule, S)
       if (r.parsed && r.parsed.title && !SC_SEARCHY.test(r.parsed.title)) { scLog(S, '✓ ' + c.id + ' 命中（mdc-ng 规则 ' + rule.__file + '）'); return r.parsed }
       if (r.parsed && r.parsed.title && SC_SEARCHY.test(r.parsed.title)) scLog(S, c.id + '：抓到的是搜索结果页（' + String(r.parsed.title).slice(0, 40) + '），不算命中')
       scLog(S, c.id + '：mdc-ng 规则未命中（' + (r.reason || '无内容') + '）' + (c.ruleOnly ? '，该源只由规则驱动，跳过通用解析' : '，改用通用解析兜底'))
@@ -10219,7 +10246,9 @@ async function scTryCandidate(code, c, S = SCRAPE) {
     if (c.ruleOnly) return null
   }
   const hdrs = c.cookies ? { cookie: c.cookies } : {}
-  let html = await scFetch(c.url, { hdrs })
+  /* 源抓取同样要能被「停止」打断：8 个源并发时，任何一个不接 _dead 都会让停止卡到它超时 */
+  const dead = () => !!(S && (S.dead || S.stop))
+  let html = await scFetch(c.url, { hdrs, _dead: dead })
   let usedUrl = c.url
   const cb = bare(code).toLowerCase()
   const hasCode = t => String(t || '').toLowerCase().replace(/[^a-z0-9]/g, '').includes(cb)
@@ -10238,7 +10267,7 @@ async function scTryCandidate(code, c, S = SCRAPE) {
       detail = l; break
     }
     if (detail) {
-      const h2 = await scFetch(detail, { hdrs })
+      const h2 = await scFetch(detail, { hdrs, _dead: dead })
       const p2 = scParsePage(h2, detail, code)
       if (usable(p2) || !usable(parsed)) { html = h2; usedUrl = detail; parsed = p2 }
     }
@@ -10328,12 +10357,14 @@ async function scSaveImages(dir, parsed, S = SCRAPE) {
   const LANDSCAPE = (sz, b) => sz.w > sz.h * (b || 1.06)
   const dl = async url => {
     /* deadline 30s：图片体积小，45s 的默认墙钟对单张图太宽松，一张图慢会拖住整部。
-     * _dead：所属刮削任务已被判定卡死时要立刻放手，别继续占着图片闸。
+     * _dead：所属刮削任务被判定卡死、**或用户点了停止**时都要立刻放手，别继续占着图片闸。
+     *   ⚠️ 2026-12-10 补上 S.stop：以前只看 S.dead（看门狗判定），用户点「停止刮削」后
+     *   正在飞的十几张图照跑不误，界面卡在「正在停止」几十秒 —— 实测卡在 60% 五分钟没动。
      * raw：要拿「跟完跳转后的最终地址」——DMM 图床 cid 不存在时是 302 到 now_printing/noimage，
      * 光看下载到的字节认不出来，看最终地址一枪毙命（bpp 判据是第二道保险）。 */
     const r = await scFetch(url, {
       bin: true, raw: true, hdrs: { referer: url }, img: true, deadline: 30000,
-      _dead: () => !!(S && S.dead)
+      _dead: () => !!(S && (S.dead || S.stop))
     })
     const finalUrl = String((r && r.url) || url)
     let b = (r && r.buf) || Buffer.alloc(0)
@@ -10649,6 +10680,10 @@ async function scrapeAsync(job) {
     /* JavDB 线上源：HTML 站就算已命中也照跑一遍 —— 它常有独家封面/剧照（FC2、无码流出），
      * 而且元数据更全（评分、想看人数）。指定网址模式除外（用户明确只信那一个页面）。 */
     await collectDb()   // 循环内没收到的（如 single 模式、或循环一次都没进）在这里兜底
+    /* 先问「是不是用户叫停的」：停止会让所有在飞的源一起失败，got 自然为空。
+     * 不先判这个，历史里就会写成「番号不存在 / 被反爬」—— 用户明明是自己停的，
+     * 回头看到这条会以为片子有问题。 */
+    scCheckStop(S)
     if (!got) throw new Error('所有站点都未能获取到「' + job.code + '」的元数据（可能被站点反爬或番号不存在）。可尝试直接粘贴该番号的详情页网址。')
     S.phase = '合并字段'; S.pct = 60
     const pri = getSourcesData().priorities
@@ -10819,6 +10854,10 @@ async function scrapeAsync(job) {
         fanartCands: (r.fanartCands || []).slice(0, 6)
       }
     }
+    /* 落盘前最后一道停止闸：图片 / 磁力都拿到了，但用户可能在最后这几秒按了停止。
+     * 这里抛错 → 走 catch 写一条「已手动停止」的失败记录，meta.json **不写**，
+     * 片子不会以半成品身份进库（已下好的图片留在 images/ 里无害，下次重刮直接覆盖）。 */
+    scCheckStop(S)
     fs.mkdirSync(dir, { recursive: true })
     fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 2))
     mirrorMeta(job.code)   // 设置了封面/元数据目录 → 镜像一份（视频与封面分离）
