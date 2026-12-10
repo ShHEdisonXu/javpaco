@@ -8854,16 +8854,30 @@ function lbSearchText(x) {
   x._ltv = _LB_ROSTER_VER
   return txt
 }
-/* 搜不到时给具体建议，而不是只说「放宽筛选条件」 */
+/* 搜不到时给具体建议，而不是只说「放宽筛选条件」
+ * 关键区分：搜索本身已经做了归一化（去横杠、全角转半角），所以「ABF292」和「ABF-292」
+ * 是等价写法 —— 只要库里真有这部，用户根本到不了这个提示。凡是走到这里的番号形态输入，
+ * 缺的都不是横杠。以前只要 4 个以上字母数字就劝人「加横杠」，搜「XYZ999」说「试试加横杠」、
+ * 搜「Nanatsumori」也说「试试加横杠」，纯属瞎猜。现在按「这个前缀库里到底有没有」分情况说。 */
 function lbEmptyHint() {
   const q = LB.q.trim()
   if (!q) return '试试放宽筛选条件'
   const tips = []
-  if (/[-\s_]/.test(q)) tips.push('番号可以去掉横杠再试（ABF292）')
-  else if (/^[0-9A-Za-z]{4,}$/.test(q)) tips.push('试试按原来的写法加横杠（ABF-292）')
+  const m = q.toUpperCase().match(/^([A-Z]{2,8})[-\s_]?(\d{2,6})$/)
+  let actorTip = false
+  if (m) {
+    const pre = m[1] + '-'
+    const hasPre = LIB.some(x => String(x.code || '').toUpperCase().startsWith(pre))
+    tips.push(hasPre
+      ? `「${m[1]}」系列库里收着别的片，但没有 ${m[1]}-${m[2]}`
+      : `库里没有 ${m[1]} 这个系列，检查下前缀拼写？`)
+  } else if (/[0-9]/.test(q) && /[-\s_]/.test(q)) {
+    tips.push('番号可以去掉横杠再试（ABF292）')
+  }
   if (/\s/.test(q)) tips.push('多个词要全部命中，可先只搜一个')
-  if (/^[A-Za-z\s]+$/.test(q)) tips.push('英文名请用罗马字（Riri Nanatsumori）')
-  tips.push('也可以换演员的中文名 / 日文名 / 别名')
+  if (/^[A-Za-z][A-Za-z\s]+$/.test(q)) { tips.push('用演员名搜的话，试罗马字（Riri Nanatsumori）或日文原名'); actorTip = true }
+  if (!tips.length) tips.push('除了番号，也能直接搜标题、标签（中字 / 4K / 巨乳）或演员名')
+  if (!actorTip) tips.push('也可以换演员的中文名 / 日文名 / 别名')
   return tips.slice(0, 2).join('；')
 }
 function lbHits() {
@@ -12686,19 +12700,28 @@ function renderMovie(codeEnc) {
   const xKey = snoKeyOf(x)
   const railList = LIB.filter(v => snoKeyOf(v) === xKey)
     .sort((a, b) => codeNum(a.code) - codeNum(b.code) || (a.code < b.code ? -1 : 1))
+  /* 右栏只放一栏：同系列够 2 部就还是同系列；不够（单体作品 / 系列独苗）改放
+   * 「这位演员的其他作品」——否则右栏整块空掉，用户找不到「她还有哪些片」的入口
+   * （以前只能靠点演员小头像进演员页，很多人根本没发现有那个页）。 */
+  const actorRail = railList.length >= 2 ? [] : actorWorksFor(x, 8)
+  const railCard = (v, cur) => {
+    const img = v.fanartUrl || v.posterUrl || ''
+    const bgc = img ? `style="background-image:url('${img}')"` : `style="background:linear-gradient(135deg, ${GRADS[v.lid % GRADS.length][0]}, ${GRADS[v.lid % GRADS.length][1]})"`
+    return `<div class="rail-item${cur ? ' cur' : ''}" ${bgc} ${cur ? '' : `onclick="location.hash='#/movie/${encodeURIComponent(v.code)}'"`} title="${libEsc(v.title)}">
+        <div class="ri-cap"><span class="ri-code">${libEsc(v.code)}</span><span class="ri-title">${libEsc(v.title)}</span></div>
+      </div>`
+  }
   const railHtml = railList.length >= 2 ? `
     <div class="rail-head">
       <h3 class="rail-h">同系列影片<em>${railList.length} 部</em></h3>
       <button class="rail-go" onclick="location.hash='#/seriesno/${encodeURIComponent(xKey)}'">进入该系列 ›</button>
     </div>
-    ${railList.map(v => {
-      const img = v.fanartUrl || v.posterUrl || ''
-      const bgc = img ? `style="background-image:url('${img}')"` : `style="background:linear-gradient(135deg, ${GRADS[v.lid % GRADS.length][0]}, ${GRADS[v.lid % GRADS.length][1]})"`
-      const cur = v.lid === x.lid
-      return `<div class="rail-item${cur ? ' cur' : ''}" ${bgc} ${cur ? '' : `onclick="location.hash='#/movie/${encodeURIComponent(v.code)}'"`} title="${libEsc(v.title)}">
-        <div class="ri-cap"><span class="ri-code">${libEsc(v.code)}</span><span class="ri-title">${libEsc(v.title)}</span></div>
-      </div>`
-    }).join('')}` : ''
+    ${railList.map(v => railCard(v, v.lid === x.lid)).join('')}` : (actorRail.length ? `
+    <div class="rail-head">
+      <h3 class="rail-h">${libEsc(x.actors[0])} 的其他作品<em>库里 ${actorRail.length} 部</em></h3>
+      <button class="rail-go" onclick="location.hash='#/actor/${encodeURIComponent(x.actors[0])}'">演员页 ›</button>
+    </div>
+    ${actorRail.map(v => railCard(v, false)).join('')}` : '')
   /* 同番号多版本：破解/中字/无码等多个文件归入本条，逐个列出（独立标签 + 各自播放） */
   /* 只认**真有视频文件**的版本：离线入库的番号 relVideo 是空的，服务端并组时会把它算进 files，
    * 不过滤就会出现「影片文件 2 个版本」但两行都没名字、播放键点下去没反应（2026-10-06 IPX-497）。 */
@@ -19257,7 +19280,57 @@ function playToast(html, ms) {
   clearTimeout(playToast._t)
   playToast._t = setTimeout(() => { const e2 = document.getElementById('vToast'); if (e2) e2.classList.remove('on') }, ms || 6000)
 }
-/* 播放队列：同番号其余版本 → 系列里的下几部 */
+/* ---------- 同演员作品索引：单体作品没有「下一集」，靠它兜底自动连播与详情页右栏 ----------
+ * LIB × actors 反查表，首次全库遍历约 5ms，之后按 LIB 长度缓存（重新扫描会自建）。
+ * 以前自动连播只接「同系列后 3 部」，单体作品 / 系列最后一集播完就停在最后一帧，
+ * 用户得自己回库页重找 —— 这是最常被抱怨的一处断点。 */
+let _lbAF = null
+function lbActorFilmsIdx() {
+  if (_lbAF && _lbAF.lib === LIB && _lbAF.n === LIB.length) return _lbAF.map
+  const map = new Map()
+  LIB.forEach(v => {
+    const seen = new Set()
+    ;(v.actors || []).forEach(n => {
+      const k = acNorm(n)
+      if (!k || seen.has(k)) return
+      seen.add(k)
+      let arr = map.get(k)
+      if (!arr) { arr = []; map.set(k, arr) }
+      arr.push(v)
+    })
+  })
+  _lbAF = { lib: LIB, n: LIB.length, map }
+  return map
+}
+/* 与 x 同演员的其它影片，按「没看过 → 看了一半 → 已看完沉底」排，其次主演员优先、新的在前。
+ * 已看完的沉底而不是直接剔除：库里只有这一位演员时，宁可给已看完的，也别给空队列。 */
+function actorWorksFor(x, limit) {
+  const acts = (x.actors || []).filter(Boolean)
+  if (!acts.length) return []
+  const idx = lbActorFilmsIdx()
+  const seen = new Set(), out = []
+  acts.forEach((n, rank) => {
+    (idx.get(acNorm(n)) || []).forEach(v => {
+      if (v.lid === x.lid || seen.has(v.lid)) return
+      seen.add(v.lid)
+      out.push({ v, rank })
+    })
+  })
+  const watched = rel => {
+    try {
+      const r = WATCHDB[watchKey(rel)]
+      return r && (r.done || (r.d > 0 && r.p / r.d >= 0.92)) ? 1 : 0
+    } catch (_) { return 0 }
+  }
+  out.sort((a, b) => {
+    const wa = watched(a.v.relPath), wb = watched(b.v.relPath)
+    if (wa !== wb) return wa - wb
+    if (a.rank !== b.rank) return a.rank - b.rank
+    return (b.v.mtime || 0) - (a.v.mtime || 0)
+  })
+  return out.slice(0, limit || 6).map(o => o.v)
+}
+/* 播放队列：同番号其余版本 → 系列里的下几部 → 系列没得接时，接同演员的作品 */
 function nextQueueFor(x, currentRel) {
   const out = []
   ;(x.files || []).forEach(f => {
@@ -19269,6 +19342,13 @@ function nextQueueFor(x, currentRel) {
     const films = (g ? g.films : []).slice().sort((a, b) => String(a.code).localeCompare(String(b.code)))
     const i = films.findIndex(v => v.lid === x.lid)
     if (i >= 0) films.slice(i + 1, i + 4).forEach(v => { if (v.url) out.push({ url: v.url, rel: v.relPath, name: v.code }) })
+  }
+  /* 系列里没有后续（单体 / 系列最后一集）：接这位演员的其它作品 3 部。
+   * 不无限延长：队列在开播时就定好，从队列里接着播的那一部不会重新计算队列。 */
+  if (!out.length) {
+    actorWorksFor(x, 3).forEach(v => {
+      if (v.relPath) out.push({ url: v.url || '', rel: v.relPath, name: v.code })
+    })
   }
   return out
 }
