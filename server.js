@@ -9459,6 +9459,32 @@ function scMakeState() {
 /* 手动中止：POST /api/scrape/stop。刮削是长流程（11 个源逐个试 + 下载图片），
  * 碰上某个源一直挂着就整条卡住，除了重启容器没有别的办法。置 stop 后各阶段自行收工。 */
 function scCheckStop(S = SCRAPE) { if (S.stop) throw new Error('已手动停止') }
+/* 失败归因（2026-12-10）：所有源都没结果时，原来只有一句「可能被站点反爬或番号不存在」，
+ * 用户分不清该换网络、换数据源、还是自己番号打错了 —— 三种情况的下一步动作完全不同。
+ * 按 scTried 里各源的失败原因归类，再给一句对应的建议。 */
+function scFailDigest(tried) {
+  const bad = (tried || []).filter(t => t && !t.ok)
+  const cat = { net: 0, block: 0, miss: 0, other: 0 }
+  for (const t of bad) {
+    const r = String(t.reason || '')
+    if (/超时|timed? ?out|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|EAI_AGAIN|socket hang up|未响应|网络|proxy|代理/i.test(r)) cat.net++
+    else if (/403|429|407|反爬|cloudflare|captcha|验证码|forbidden|too many requests/i.test(r)) cat.block++
+    else if (/没有这个番号|未收录|不含该番号|搜不到|not found|404|页面里没有/i.test(r)) cat.miss++
+    else cat.other++
+  }
+  const parts = []
+  if (cat.net) parts.push('网络不可达 ' + cat.net + ' 个站')
+  if (cat.block) parts.push('被反爬拦截 ' + cat.block + ' 个站')
+  if (cat.miss) parts.push('站内没有这个番号 ' + cat.miss + ' 个站')
+  if (cat.other) parts.push('其他原因 ' + cat.other + ' 个站')
+  const top = Math.max(cat.net, cat.block, cat.miss, cat.other)
+  let hint
+  if (top > 0 && cat.net === top) hint = '先到「设置 → 网络」测一下代理连通性，或直接粘贴该番号的详情页网址。'
+  else if (top > 0 && cat.block === top) hint = '站点在拦爬虫：换一个数据源、过一会儿再试，或直接粘贴详情页网址。'
+  else if (top > 0 && cat.miss === top) hint = '多数站点都没收录它：核对番号拼写（横杠、字幕后缀 -C/-UC），或粘贴详情页网址。'
+  else hint = '可以换数据源重试，或直接粘贴该番号的详情页网址。'
+  return { cat, text: parts.join('、') || '没有任何站点返回可用信息', hint }
+}
 function scLog(S, s) {
   S.log.push(`[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${s}`)
   if (S.log.length > 200) S.log.shift()
@@ -10684,7 +10710,7 @@ async function scrapeAsync(job) {
      * 不先判这个，历史里就会写成「番号不存在 / 被反爬」—— 用户明明是自己停的，
      * 回头看到这条会以为片子有问题。 */
     scCheckStop(S)
-    if (!got) throw new Error('所有站点都未能获取到「' + job.code + '」的元数据（可能被站点反爬或番号不存在）。可尝试直接粘贴该番号的详情页网址。')
+    if (!got) { const dg = scFailDigest(scTried); throw new Error('「' + job.code + '」没拿到元数据（' + dg.text + '）。' + dg.hint) }
     S.phase = '合并字段'; S.pct = 60
     const pri = getSourcesData().priorities
     /* 先判「同名不同作品」（番号撞车）：这些源的文字字段一律不进择优，否则会拼出一部不存在的片子 */

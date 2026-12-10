@@ -8589,6 +8589,63 @@ const lbResPx = x => {
   return 0
 }
 
+/* ================= 影片库筛选条件记忆（2026-12-10） =================
+ * 为什么加：实测「分类选无码 → 站内跳一圈回来还在，但刷新一下就回全部」。
+ * 固定只看某几类的人，每次重开 App / 刷页面都要重选四五个条件。
+ * 只记「用户选定的条件」，不记 shown / rnd / seed（那两个是一次性动作，记住反而是 bug）。
+ * 存的旧值若在当前版本已不合法（分类被删、网盘账号移除、女优改名）→ 校验时回落「全部」，
+ * 并且结果栏会挂一枚「筛选 N 项 · 清空」胶囊，让用户随时知道「列表为什么这么短」。 */
+const LB_FLT_KEY = 'javpaco.lbfilter'
+const LB_BODIES = ['爆乳', '巨乳', '普通', '贫乳']
+const LB_LIBS = ['全部', '有影片', '没影片']
+const LB_KEEP = ['q', 'cat', 'cup', 'body', 'studio', 'series', 'year', 'actor', 'genre', 'sort', 'desc', 'res', 'lib', 'src', 'path']
+const lbFltSnap = () => JSON.stringify({
+  ...Object.fromEntries(LB_KEEP.map(k => [k, LB[k]])),
+  tags: [...LB.tags].sort(),
+})
+let _lbFltLast = ''
+function lbFltSave() {
+  let s
+  try { s = lbFltSnap() } catch (_) { return }
+  if (s === _lbFltLast) return          // 值没变就别写盘：lbRenderWall 每次渲染都会调它
+  _lbFltLast = s
+  try { localStorage.setItem(LB_FLT_KEY, s) } catch (_) {}
+}
+function lbFltLoad() {
+  let o = null
+  try { o = JSON.parse(localStorage.getItem(LB_FLT_KEY) || 'null') } catch (_) { o = null }
+  if (!o || typeof o !== 'object') return
+  const oneOf = (v, arr, dft) => (arr.includes(String(v)) ? String(v) : dft)
+  const str = v => (typeof v === 'string' ? v : '')
+  LB.q = str(o.q)
+  LB.cat = oneOf(o.cat, LB_CATS, '全部')
+  LB.cup = oneOf(o.cup, LB_CUPS, '全部')
+  LB.body = oneOf(o.body, LB_BODIES, '全部')
+  LB.res = oneOf(o.res, ['全部'].concat(LB_RESS), '全部')
+  LB.lib = oneOf(o.lib, LB_LIBS, '全部')
+  LB.sort = oneOf(o.sort, LB_SORTS.map(s => s[0]), 'add')
+  LB.desc = typeof o.desc === 'boolean' ? o.desc : true
+  LB.studio = str(o.studio) || '全部'
+  LB.series = str(o.series) || '全部'
+  LB.year = str(o.year) || '全部'
+  LB.actor = str(o.actor) || '全部'
+  LB.genre = str(o.genre) || '全部'
+  LB.path = str(o.path)
+  if (o.src && String(o.src) !== '全部') LB.src = String(o.src)   // 媒体源另有一套 javpaco.lbsrc，这里以新键为准
+  if (Array.isArray(o.tags)) o.tags.forEach(t => { if (LB_TAGS.includes(String(t))) LB.tags.add(String(t)) })
+  _lbFltLast = lbFltSnap()
+}
+/* 生效中的条件项数（给「筛选 N 项 · 清空」胶囊用）：搜索词也算一项 */
+function lbFltCount() {
+  let n = 0
+  if (LB.q) n++
+  LB_KEEP.forEach(k => { if (k !== 'q' && k !== 'path' && k !== 'desc' && k !== 'sort' && LB[k] && LB[k] !== '全部') n++ })
+  if (LB.path) n++
+  n += LB.tags.size
+  return n
+}
+lbFltLoad()
+
 /* ---- 影片库「媒体源」筛选（2026-10-15，多账号）----
  * relVideo 前缀 → 来源实例键：'local' / 'online' / 'pan115' / 'pan115@2' / 'webdav@2' / 'guangya@3' …
  * ⚠ 必须把 files[] 里每个版本都算上：一个番号可能本地一份 + 网盘一份，
@@ -10378,6 +10435,7 @@ function renderLibBrowse() {
 }
 function lbRenderWall() {
   LB.forceMore = false   // 筛选/布局任何变化都回到常规分页状态
+  lbFltSave()            // 所有筛选变更都会走到这里 → 统一在这里落盘（值没变时不写）
   const bar = document.getElementById('lbBarIn'), wall = document.getElementById('lbWallIn')
   if (!bar || !wall) return
   const hits = lbHits()
@@ -10400,6 +10458,7 @@ function lbRenderWall() {
    * 不随筛选面板折叠）；id=bulkBtn 与 bulkToggleCode 里回写「已选 N」的那段对齐。
    * ⚠ 这段是模板字符串：注释里别出现反引号，会把整段截断（_thtmlsyn 就有这一条体检）。 */
   bar.innerHTML = `<span class="n">共找到 <b>${hits.length.toLocaleString()}</b> 个结果</span>
+    ${lbFltCount() ? `<button class="lb-ctl on" id="lbFlush" onclick="lbReset()" title="这些条件会一直记住（刷新、重开 App 都在），点一下全部清空">筛选 ${lbFltCount()} 项 · 清空 ✕</button>` : ''}
     <span class="lb-viewbar">
       <button class="lb-ctl${BULK ? ' on' : ''}" id="bulkBtn" onclick="bulkToggleMode()"
         title="多选：勾选多部影片后统一加入清单 / 隐藏 / 加标签 / 重新刮削 / 删除">☐ 批量管理${BULK && BULK.size ? ' · 已选 ' + BULK.size : ''}</button>
@@ -19676,6 +19735,11 @@ function shadeTap(e) {
   }
   PLAYER.lastTap = now; PLAYER.lastTapX = e.clientX
   clearTimeout(PLAYER.singleT)
+  const vw0 = document.getElementById('vWrap')
+  /* 2026-12-10：控制条藏着时**立刻**唤出 —— 原来一律等 340ms 区分双击，
+   * 手感上就是「点了屏幕没反应」。只有「已经显示 → 收起」这个方向才需要等，
+   * 那 340ms 是留给双击快进/快退的判定窗口。 */
+  if (vw0 && vw0.classList.contains('idle')) { wake(); return }
   PLAYER.singleT = setTimeout(() => {
     if (!PLAYER) return
     const vw = document.getElementById('vWrap'); if (!vw) return
@@ -29963,13 +30027,13 @@ html.softfs-open footer { display: none !important; }
      按钮行只留高频键，⏪10/⏩10 保留（比拖进度条准），音量交给实体键。 */
   .vcc { padding: 44px 10px calc(8px + env(safe-area-inset-bottom, 0px)) !important; }
   .vseek { gap: 6px !important; }
-  .vprog { height: 28px !important; }
+  .vprog { height: 34px !important; }
   .vprog .vpr-track { height: 4px !important; }
   .vprog .vpr-dot { transform: translate(-50%, -50%) scale(1) !important; }
   .vctl { gap: 0 !important; margin-top: 0 !important; }
   .vctl-main, .vctl-right { gap: 0 !important; }
-  .vpbtn { min-width: 42px !important; height: 42px !important; padding: 0 !important; }
-  .vpbtn-play { width: 50px !important; height: 50px !important; }
+  .vpbtn { min-width: 46px !important; height: 46px !important; padding: 0 !important; }
+  .vpbtn-play { width: 52px !important; height: 52px !important; }
   .vpbtn-txt { padding: 0 9px !important; font-size: 12px !important; }
   .vtime { font-size: 11px !important; min-width: 38px !important; padding: 0 !important; }
   .vvol { display: none !important; }        /* 音量交给系统实体键，常驻滑条要吃掉 126px */
@@ -29979,7 +30043,7 @@ html.softfs-open footer { display: none !important; }
   .vmenu { bottom: 118px !important; right: 10px !important; min-width: 172px !important; max-height: 60vh !important; }
   .vmenu button { padding: 11px 12px !important; }
   /* 弹层模式原本唯一的关闭按钮会被播放器盖住 → 保证全屏时有关闭出口 */
-  .vwrap .vclose { display: flex !important; top: calc(10px + env(safe-area-inset-top, 0px)) !important; left: 10px !important; width: 40px !important; height: 40px !important; }
+  .vwrap .vclose { display: flex !important; top: calc(10px + env(safe-area-inset-top, 0px)) !important; left: 10px !important; width: 46px !important; height: 46px !important; }
   .vosd-top { padding-left: 58px !important; }
   /* 横屏时控制条别占掉半个屏幕 */
   @media (orientation: landscape) {
