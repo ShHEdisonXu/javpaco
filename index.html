@@ -8786,11 +8786,87 @@ function lbTagsOf(x) {   // 类型关键词命中（OR 多选）
 /* lbHits 结果缓存：筛选状态没变就不再全量 filter+sort（万部级一次 ~2ms，省的是重复劳动）。
  * LIB / LIB_ALL 任何一处重建都要调 lbHitsInvalidate()（见下）。 */
 function lbHitsInvalidate() { LB._hitsKey = null; LB._hits = null }
+/* ---------- 搜索归一化与演员索引 ----------
+ * 2026-12-10：以前搜索就是 `haystack.includes(q)`，实测四种日常输入全部 0 结果：
+ *   ABF292（不带横杠）／新井 中字（空格分词）／Nanatsumori（罗马字）／松本鈴香（别名）
+ * 而名册里 furi 覆盖 98%、alias 36%、name_en 22%，数据一直都有，只是搜索没用上。
+ * 这里补三层：①番号去符号归一化 ②空格分词 AND ③演员按名册展开别名/罗马字/假名。 */
+function lbNorm(s) {
+  let t = String(s || '')
+  /* 全角 → 半角（１２３ＡＢＣ → 123ABC）：中文输入法下打出的番号常是全角 */
+  t = t.replace(/[\uFF01-\uFF5E]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+  /* 片假名 → 平假名（ミル → みる）：名册里 furi 是平假名，用户从别处复制来常是片假名 */
+  t = t.replace(/[\u30A1-\u30F6]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60))
+  /* 只留字母数字 + 假名 + 汉字：横杠、空格、下划线、点全去掉，ABF-292 == ABF292 == abf 292 */
+  return t.toUpperCase().replace(/[^0-9A-Z\u3040-\u309F\u4E00-\u9FFF]/g, '')
+}
+/* 名册版本号：名册异步到位后 ++，让已缓存的搜索文本失效重算 */
+let _LB_ROSTER_VER = 0
+window.__jpLbRosterBump = () => { _LB_ROSTER_VER++; lbHitsInvalidate() }
+/* 搜索专用的轻量演员索引：acNorm(名/别名) → "英文名 日文名 中文名 假名 罗马字 其它别名"。
+ * 不复用 buildRoster()/ACR_KEY —— 那套只在进演员页时才建（25422 条全量索引），
+ * 库页搜索时它是空的，直接查会一条都命不中。这里只保留搜索要用的字段，首次约 40ms。 */
+let _LB_ACT_IDX = null, _LB_ACT_VER = -1
+function lbActorIdx() {
+  if (_LB_ACT_IDX && _LB_ACT_VER === _LB_ROSTER_VER) return _LB_ACT_IDX
+  const m = new Map()
+  const arr = (typeof ACTRESSES !== 'undefined' && Array.isArray(ACTRESSES)) ? ACTRESSES : []
+  for (const a of arr) {
+    if (!a) continue
+    const extra = [a.name_en, a.name_ja, a.name_zh, a.furi, a.mcanon].filter(Boolean).join(' ')
+    const al = Array.isArray(a.alias) ? a.alias.filter(Boolean).join(' ') : ''
+    const val = (extra + ' ' + al).trim()
+    if (!val) continue
+    /* 主名与每个别名都能反查到同一份补充信息（用别名搜也要命中这个人） */
+    const keys = [a.name].concat(Array.isArray(a.alias) ? a.alias : [])
+    for (const k of keys) {
+      if (!k) continue
+      const nk = acNorm(String(k))
+      if (nk) m.set(nk, (m.get(nk) || '') + ' ' + val)
+    }
+  }
+  _LB_ACT_IDX = m; _LB_ACT_VER = _LB_ROSTER_VER
+  return m
+}
+/* 一部影片的完整搜索文本（含演员的别名/英文名/日文名/假名），结果缓存在 item 上。
+ * 首次全库 1300+ 条各算一次约 10ms，之后输入每个字符都是纯 includes。 */
+function lbSearchText(x) {
+  if (x._ltv === _LB_ROSTER_VER && x._lt != null) return x._lt
+  const idx = lbActorIdx()
+  /* 标签与类别也进搜索文本：搜「中字」「4K」「巨乳」「人妻」是自然行为，
+   * 以前这些词只在筛选胶囊里能点，搜索框输入一律 0 结果。
+   * x.tags 是入库时探测好的现成字段，直接 join，不在这里跑 lbTagsOf 那串正则。 */
+  const parts = [x.code, x.title, x.scrapeTitle,
+    (x.tags || []).join(' '), (x.genres || []).join(' ')]
+  ;(x.actors || []).forEach(n => {
+    parts.push(n)
+    const extra = idx.get(acNorm(n))
+    if (extra) parts.push(extra)
+    else acAliases(n).forEach(a => parts.push(a))
+  })
+  const txt = parts.filter(Boolean).join(' ')
+  x._lt = txt
+  x._ltN = lbNorm(txt)
+  x._ltv = _LB_ROSTER_VER
+  return txt
+}
+/* 搜不到时给具体建议，而不是只说「放宽筛选条件」 */
+function lbEmptyHint() {
+  const q = LB.q.trim()
+  if (!q) return '试试放宽筛选条件'
+  const tips = []
+  if (/[-\s_]/.test(q)) tips.push('番号可以去掉横杠再试（ABF292）')
+  else if (/^[0-9A-Za-z]{4,}$/.test(q)) tips.push('试试按原来的写法加横杠（ABF-292）')
+  if (/\s/.test(q)) tips.push('多个词要全部命中，可先只搜一个')
+  if (/^[A-Za-z\s]+$/.test(q)) tips.push('英文名请用罗马字（Riri Nanatsumori）')
+  tips.push('也可以换演员的中文名 / 日文名 / 别名')
+  return tips.slice(0, 2).join('；')
+}
 function lbHits() {
   const q = LB.q.trim().toUpperCase()
-  /* 1~2 个字符的短关键词（单个数字/字母）只搜番号和女优名：标题里数字太密
-   * （「絶頂783回痙攣9776回…」），单字符搜标题会撞出一片不相干的影片。3 字符起恢复全文。 */
-  const qShort = q.length <= 2
+  /* 单字符（A / 1 / 中）只搜番号和女优名：标题里数字汉字太密，一个字撞出一片不相干的影片。
+   * 两个字符起恢复全文 —— 「中字」「4K」「みる」「巨乳」都是两个字的有效词，卡在 2 会全落空。 */
+  const qShort = q.length === 1
   /* 缓存命中：筛选/排序状态与上次完全一致 → 直接复用（LIB 变化会由 lbHitsInvalidate 清掉） */
   const ck = [q, LB.cat, LB.res, LB.lib, LB.src, LB.studio, LB.series, LB.year, LB.genre, LB.actor,
     LB.cup, LB.body, LB.sort, LB.desc, LB.rnd, LB.seed, LB.path, LB.tags ? [...LB.tags].sort().join(',') : ''].join('\u0001')
@@ -8804,9 +8880,24 @@ function lbHits() {
     }
     /* 媒体源筛选（多账号）：这个番号只要有**任一版本**来自该来源就算命中（files[] 里也算） */
     if (LB.src !== '全部' && !lbSrcKeysOf(x).has(LB.src)) return false
-    if (q && !(qShort
-      ? `${x.code || ''} ${(x.actors || []).join(' ')}`
-      : `${x.code} ${x.title || ''} ${x.scrapeTitle || ''} ${(x.actors || []).join(' ')}`).toUpperCase().includes(q)) return false
+    /* 关键词：空格/逗号/顿号分隔 = 多个词全部命中（AND）。
+     * 每个词先按原样子串匹配；没命中再按归一化文本匹配（去横杠/全角半角），
+     * 归一化只在词长 ≥3 时启用 —— 「A」「1」这类单字符归一化后会撞一片。 */
+    if (q) {
+      const words = q.split(/[\s,，、/]+/).filter(Boolean)
+      const raw = qShort ? `${x.code || ''} ${(x.actors || []).join(' ')}` : lbSearchText(x)
+      const rawU = raw.toUpperCase()
+      const rawN = qShort ? lbNorm(raw) : x._ltN
+      const ok = words.every(w => {
+        if (rawU.includes(w)) return true
+        const wn = lbNorm(w)
+        /* 长度门槛按字符类型分：假名/汉字两字符就该放行（「みる」「新井」是很自然的词），
+         * 英数字仍要求 ≥3 —— 「A」「1」归一化后会撞一片。 */
+        const cjk = /[\u3040-\u309F\u30A1-\u30FF\u4E00-\u9FFF]/.test(w)
+        return (cjk ? wn.length >= 2 : wn.length >= 3) && rawN.includes(wn)
+      })
+      if (!ok) return false
+    }
     if (LB.studio !== '全部' && (x.studio || '') !== LB.studio) return false
     if (LB.series !== '全部' && (x.series || '') !== LB.series) return false
     if (LB.year !== '全部' && lbYearOf(x) !== LB.year) return false
@@ -8834,6 +8925,24 @@ function lbHits() {
   else if (LB.sort === 'size') hits.sort((a, b) => dir * ((a.size || 0) - (b.size || 0)))
   /* 分辨率：按档位（较小边像素）排，同档再用文件大小兜底 —— 否则同一档里顺序全靠运气 */
   else if (LB.sort === 'res') hits.sort((a, b) => dir * ((lbResPx(a) - lbResPx(b)) || ((a.size || 0) - (b.size || 0))))
+  /* 有搜索词时再按「匹配质量」稳定排序：番号全等 > 演员全等 > 番号前缀 > 演员包含。
+   * 原来纯按业务排序（默认加入时间），搜「ABF」时 ABF-292 可能排在 ABF-003 后面；
+   * V8 的 sort 是稳定的，同分保留上面的业务顺序。随机模式下不干预。 */
+  if (q && !LB.rnd) {
+    const qU = q.replace(/\s+/g, ''), qN = lbNorm(q)
+    const rank = x => {
+      const c = String(x.code || '').toUpperCase()
+      if (c === qU) return 100
+      if (qN.length >= 3 && lbNorm(c) === qN) return 96
+      const acts = (x.actors || []).map(a => String(a).toUpperCase())
+      if (acts.some(a => a === qU)) return 80
+      if (c.startsWith(qU)) return 60
+      if (qN.length >= 3 && lbNorm(c).startsWith(qN)) return 56
+      if (acts.some(a => a.includes(qU))) return 40
+      return 0
+    }
+    hits = hits.map(v => [rank(v), v]).sort((a, b) => b[0] - a[0]).map(p => p[1])
+  }
   if (LB.rnd) {   // 随机：用 seed 做可复现洗牌，点一次换一次顺序
     let s = LB.seed || 7
     const r = () => { s = (s * 16807) % 2147483647; return s / 2147483647 }
@@ -10299,7 +10408,7 @@ function renderLibBrowse() {
           <label>搜索</label>
           <div class="lb-search">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--text-dim)" stroke-width="2.2"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
-            <input id="lbQ" placeholder="番号 / 标题 / 演员（1~2 字符只搜番号·演员）" value="${libEsc(LB.q)}">
+            <input id="lbQ" placeholder="番号 / 标题 / 演员（可用别名·罗马字；空格分隔多个条件）" value="${libEsc(LB.q)}">
           </div>
           <button class="lb-ctl" id="lbFold" onclick="lbToggleFold()" title="收起 / 展开筛选面板">${LB_FOLD() ? '▾ 展开筛选' : '▴ 收起筛选'}</button>
         </div>
@@ -10473,7 +10582,7 @@ function lbRenderWall() {
         ? `<div class="lb-list${pic === 'v' ? ' v' : ''}">` + hits.slice(0, LB.shown).map(lbCard).join('') + '</div>'
         : `<div class="lb-grid${pic === 'v' ? ' v' : ''}${pin ? ' pin' : ''}"${pin ? ` style="--lb-cols:${LBV.cols}"` : ''}>` + hits.slice(0, LB.shown).map(lbCard).join('') + '</div>') +
       lbMoreBtnHtml(hits.length, LB.shown)
-    : '<div class="lb-none">没有符合条件的影片，试试放宽筛选条件</div>'
+    : `<div class="lb-none">没有符合条件的影片<br><span style="font-size:12.5px;opacity:.75">${lbEmptyHint()}</span></div>`
   lazyAssign(wall)   // 只有看得见的封面才真正下载
 }
 /* 「显示更多」按钮 HTML：到 DOM 上限后换成「仍要继续」的二次确认文案 */
@@ -11303,7 +11412,9 @@ let ACT_AVA_MAP = null
  * 女优详情页的大图因为带 ?v= 版本戳会立刻换新，但影片详情页「演员」小头像、订阅页那边的头像
  * 还是旧的 → 同一张脸在不同页面长得不一样，而且重启前永远不会自愈。
  * 声明在 9073 附近（在 ACR 之后），但函数声明会提升，且所有调用点都是用户操作触发的，不存在 TDZ 问题。 */
-function acRosterClear() { ACR = null; ACT_AVA_MAP = null }
+/* 名册一变（首次加载 / 重名合并 / 改资料），影片上缓存的搜索文本（别名·罗马字·假名）就过期了，
+ * 这里统一让它们失效重算 —— 否则刚合并完的名字搜不到，得刷新页面才生效。 */
+function acRosterClear() { ACR = null; ACT_AVA_MAP = null; if (window.__jpLbRosterBump) window.__jpLbRosterBump() }
 function actorAvaOf(name) {
   if (!ACT_AVA_MAP) {
     buildRoster()
@@ -21769,6 +21880,13 @@ async function loadActressData() {
   if (al && typeof al === 'object' && !Array.isArray(al)) AC_ALIAS = al
   if (mg && typeof mg === 'object' && !Array.isArray(mg)) AC_MERGE = mg
   acRosterClear()
+  /* 搜索别名索引预建：25422 条建一次约两百毫秒，放在名册到位后的空闲期做，
+   * 否则用户第一次在库页搜索会顿一下（不预建也能用，只是首次慢）。 */
+  try {
+    const warm = () => { try { lbActorIdx() } catch (_) {} }
+    if (window.requestIdleCallback) requestIdleCallback(warm, { timeout: 4000 })
+    else setTimeout(warm, 1500)
+  } catch (_) {}
   ACT_META = null   // 女优资料到了 → 重建影片库的有码/无码·罩杯映射
   /* #/ranking 也要：榜单卡片的作品数取自名册（详情页同一个值），名册晚到就得重画一次，
    * 否则先按 rankings.json 的站点值画完就定住了，与详情页不一致。 */
