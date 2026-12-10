@@ -14311,11 +14311,27 @@ window.scrapeStart = function () {
   const full = !!(document.getElementById('addFull') || {}).checked
   const st = document.getElementById('addStatus')
   if (!raw && !url) { if (st) st.textContent = '请填番号或详情页网址'; return }
-  const items = raw ? [...new Set(addSplitInput(raw))] : ['']
+  const all = raw ? [...new Set(addSplitInput(raw))] : ['']
+  /* 已在库的跳过：粘进一整批番号（常是从文件夹复制的文件名/路径）时，里面往往混着一堆
+   * 早就入库的 —— 原来会原样重刮，把用户手改过的封面/标题/演员覆盖掉，还白等几十分钟。
+   * 判定用「归一化后包含」：路径 .../SSIS-001-UC/xxx.mp4 里含 SSIS001，SSIS_001 也能命中。 */
+  const _nbNorm = s => String(s || '').toUpperCase().replace(/[^0-9A-Z]/g, '')
+  let fresh = all, skipped = 0
+  if (!url && all.length && typeof LIB !== 'undefined' && LIB && LIB.length) {
+    const haveCodes = LIB.map(x => _nbNorm(x.code)).filter(Boolean)
+    const isHave = s => { const n = _nbNorm(s); return !!n && haveCodes.some(h => n.includes(h)) }
+    fresh = all.filter(c => !isHave(c))
+    skipped = all.length - fresh.length
+    if (!fresh.length) {
+      if (st) st.textContent = `这 ${all.length} 部都已在库里，未重复刮削；要更新信息请到影片详情页点「刮削」`
+      return
+    }
+  }
+  const items = fresh
   /* NFO 粘贴入口已移除（设置 → 添加影片不再提供 NFO 输入框），仍给后端留空字段保持接口不变 */
   /* raw 字段留住用户当初粘进来的原文（文件名/路径）：失败卡片要靠它显示「原文件名 + 路径」 */
   const n = addEnqueue(items.map((c, i) => ({ code: c, raw: c, url: url && i === 0 ? url : '', nfo: '', sourceId: url ? '' : sourceId, full })))
-  if (st) st.textContent = '已加入队列 ' + n + ' 部' + (_addBusy ? '（当前有任务在跑，会排到后面）' : '')
+  if (st) st.textContent = '已加入队列 ' + n + ' 部' + (skipped ? `（跳过 ${skipped} 部已在库的）` : '') + (_addBusy ? '（当前有任务在跑，会排到后面）' : '')
   const inp = document.getElementById('addCode'); if (inp) inp.value = ''
 }
 /* 把新任务追加进队列并（必要时）启动执行循环 */
