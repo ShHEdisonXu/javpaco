@@ -5625,6 +5625,97 @@ setTimeout(function () { try { window.__jpBootFlush() } catch (_) {} }, 9000)
 
 <!-- ============ 添加影片（在线刮削 · #/add 独立视图） ============ -->
 <div class="settings-page" id="addPage" data-mod="pgwrap" data-st="pgwrap"></div>
+
+<!-- ============ 任务中心（独立视图 #/tasks/scrape · #/tasks/scan · #/tasks/preview） ============
+     三个子视图共用一个全屏容器；#addTasks 常驻在这里（不随 #/add 的 renderAdd 重建），
+     所有 __taskPoll / paintCol / aqbRefresh 靠 id 找 DOM，照常工作。 -->
+<div class="settings-page task-page" id="taskPage" data-mod="pgwrap" data-st="pgwrap">
+  <div class="tp-head">
+    <button class="sp-back" onclick="location.hash='#/add'" title="返回添加页">‹</button>
+    <h1>任务中心</h1>
+    <span class="tp-head-grow"></span>
+    <span class="tp-head-hint" id="tpHeadHint">后台任务统一管理</span>
+  </div>
+  <nav class="tp-nav" id="tpNav">
+    <a data-tp="scrape" onclick="tpGo('scrape')">⇩ 刮削</a>
+    <a data-tp="scan" onclick="tpGo('scan')">◎ 扫描</a>
+    <a data-tp="preview" onclick="tpGo('preview')">▷ 预览</a>
+    <a data-tp="sources" onclick="tpGo('sources')">⚙ 数据源</a>
+  </nav>
+  <div class="tp-body">
+    <!-- 刮削：直接复用原刮削任务模块（所有 id 保留） -->
+    <section class="tp-pane" data-tp="scrape">
+      <div id="tpScrapeOverview" class="tp-overview"></div>
+    <div class="add-tasks" id="addTasks" data-mod="addtasks" data-st="addtasks">
+          <div class="atx-h">
+            <span class="atx-dot" id="atxDot"></span>
+            <span class="atx-title">刮削任务</span>
+            <span class="atx-state" id="atxState">队列空闲</span>
+            <span class="atx-grow"></span>
+            <button class="atx-btn primary" id="atxRetryAll" onclick="__retryAllFailed()" title="把历史里所有失败的番号逐条重新排队（会先清掉它们已有的离线数据）">⟳ 重试全部失败</button>
+            <button class="atx-btn" id="addClearBtn" style="display:none" onclick="addClearDone()" title="只移除已经跑完（成功/失败）的记录，排队中和正在跑的保留">清空已完成</button>
+          </div>
+          <div class="atx-tabs" role="tablist">
+            <button class="atx-tab" data-at="run" role="tab" onclick="atTab('run')">进行中<span class="atx-n run" id="atNRun">0</span></button>
+            <button class="atx-tab" data-at="wait" role="tab" onclick="atTab('wait')">排队<span class="atx-n" id="atNWait">0</span></button>
+            <button class="atx-tab" data-at="fail" role="tab" onclick="atTab('fail')">失败<span class="atx-n bad" id="atNFail">0</span></button>
+            <button class="atx-tab" data-at="hist" role="tab" onclick="atTab('hist')">历史<span class="atx-n" id="atNHist">0</span></button>
+          </div>
+          <div class="add-queuebar" id="addQueueBar">
+            <span class="aqb-title">入库队列</span>
+            <span class="aqb-item"><b id="aqbWait">—</b> 待跑</span>
+            <span class="aqb-state" id="aqbState">连接中…</span>
+            <span class="aqb-sep">·</span>
+            <span class="aqb-item" title="本次启动以来队列跑完的条数（失败也算跑完），跟右边「失败 N」的口径不同：后者按番号去重、跨轮累计"><b id="aqbDone">—</b> 本轮已处理</span>
+            <span class="aqb-fail" id="aqbFail"></span>
+            <span class="aqb-act">
+              <button class="aqb-btn" id="aqbStop" onclick="aqbStopActive()" style="display:none" title="中止正在刮削的任务；队列里还没开始的番号不受影响">⏹ 停止正在刮的</button>
+              <button class="aqb-btn" id="aqbPause" onclick="aqbTogglePause()" title="暂停/继续队列">⏸ 暂停</button>
+              <button class="aqb-btn" onclick="aqbClear()" title="清空待跑队列（已入库的不受影响）">清空待跑</button>
+            </span>
+          </div>
+          <div class="atx-body">
+            <!-- 进行中：页内批量进度（addProg，服务端队列在刮时由 paintScrapeDetail 让位）+ 服务端在刮的每一条 -->
+            <section class="atx-pane" data-at="run">
+              <div id="addProg" class="add-prog" style="display:none">
+                <div class="ap-head">
+                  <div class="ap-title" id="addProgTitle"></div>
+                  <div class="ap-sub" id="addProgSub"></div>
+                  <span class="ap-act">
+                    <button class="ap-btn" id="addRetryBtn" style="display:none" onclick="addRetryFail()"></button>
+                    <button class="ap-btn ghost" id="addClearFailBtn" style="display:none" onclick="addClearFail()">🗑 清空失败项</button>
+                    <button class="ap-btn stop" id="addStopBtn" style="display:none" onclick="addStop()">■ 停止</button>
+                  </span>
+                </div>
+                <div class="ap-bar"><i id="addProgBar"></i></div>
+                <details class="ap-logwrap" id="addLogWrap"><summary>站点明细（诊断用 · 每站返回结果实时刷）</summary><div class="ap-log" id="addProgLog"></div></details>
+              </div>
+              <div class="ap-jobs" id="addJobsR"><div class="aq-none">载入中…</div></div>
+            </section>
+            <!-- 排队中 -->
+            <section class="atx-pane" data-at="wait">
+              <div class="ap-jobs" id="addJobsQ"><div class="aq-none">载入中…</div></div>
+            </section>
+            <!-- 失败：按原因分组（paintCol 里按 err 文案聚类），每组可整组重试 -->
+            <section class="atx-pane" data-at="fail">
+              <div class="ap-jobs" id="addJobsF"><div class="aq-none">载入中…</div></div>
+            </section>
+            <!-- 历史：表格式，先渲染 50 条 + 加载更多 -->
+            <section class="atx-pane" data-at="hist">
+              <div class="atx-hist" id="atHistTable"><div class="ah-empty">加载中…</div></div>
+            </section>
+          </div>
+    </div>
+
+    </section>
+    <!-- 扫描：深入管理 -->
+    <section class="tp-pane" data-tp="scan"><div id="tpScanBody" class="tp-loading">载入中…</div></section>
+    <!-- 预览：深入管理 -->
+    <section class="tp-pane" data-tp="preview"><div id="tpPreviewBody" class="tp-loading">载入中…</div></section>
+    <!-- 数据源：MDC-NG 风格站点管理 -->
+    <section class="tp-pane" data-tp="sources"><div id="tpSourcesBody" class="tp-loading">载入中…</div></section>
+  </div>
+</div>
 <div class="ac-lightbox" id="acLightbox" onclick="this.classList.remove('open')"><img id="acLightboxImg" alt=""></div>
 <div class="ac-modal" id="acModal" onclick="if(event.target===this)this.classList.remove('open')"><div class="acm-box" id="acmBox"></div></div>
 <!-- 115 网盘浏览弹层（添加页 →「☁ 添加 115 网盘目录」用） -->
@@ -8055,6 +8146,7 @@ const modeOf = () => {
   if (h.startsWith('#/lib')) return 'lib'
   if (h.startsWith('#/settings')) return 'sp'
   if (h.startsWith('#/add')) return 'add'
+  if (h.startsWith('#/tasks/')) return 'add'   /* 任务中心沿用添加页的尺寸变量与装修分组 */
   return 'home'
 }
 const isMovieMode = () => modeOf() === 'movie'   // 参数归属只看路由：装修画布（iframe）里 EDIT_MODE 恒为 null
@@ -11182,7 +11274,8 @@ function pageLabelFor(h) {
   if (h === '#/search') { try { return OS_ST && OS_ST.q ? '搜索 · ' + OS_ST.q : '搜索' } catch (_) { return '搜索' } }
   const MAP = { '#/settings': '设置', '#/add': '添加影片', '#/actors': '女优', '#/ranking': '排行榜',
     '#/favorites': '收藏', '#/subs': '订阅', '#/top': '榜单', '#/lib': '影片库',
-    '#/stats': '统计' }
+    '#/stats': '统计', '#/tasks/scrape': '任务中心 · 刮削', '#/tasks/scan': '任务中心 · 扫描',
+    '#/tasks/preview': '任务中心 · 预览', '#/tasks/sources': '任务中心 · 数据源' }
   return MAP[h] || ''
 }
 function syncTitle() {
@@ -11293,6 +11386,11 @@ function route__core() {
     /* 进设置页顺带探一次本机播放器：把「将用哪个」直接显示出来，别等点播放失败才知道 */
     try { if (typeof window.probePlayer === 'function') window.probePlayer(false) } catch (_) {}
   }
+  /* 任务中心 #/tasks/*：独立全屏页，和添加页互斥。tpRoute 负责 open/toggle/子视图渲染。
+   * 必须在下面的「离开 #/add 清空 DOM」之前跑 —— 那里会把 addPage 清掉，但 #addTasks 已常驻在
+   * #taskPage 里，不受影响。 */
+  let taskOn = false
+  try { taskOn = !!(window.tpRoute && window.tpRoute()) } catch (_) {}
   const addOn = h === '#/add'
   /* 离开 #/add 时把三列+状态条存进 localStorage：下次进来先秒填缓存，别白屏等 2.5s 轮询 */
   if (!addOn) {
@@ -11366,7 +11464,7 @@ function route__core() {
   if (listPage.classList.contains('open')) lazyAssign(listPage)
   if (acPage.classList.contains('open')) lazyAssign(acPage)       // 女优列表 / 女优详情 / 排行榜
   if (addOn) lazyAssign(addPageEl)                               // 添加影片页（卡片是异步铺的）
-  const anyOn = settingsOn || addOn || actorsOn || rankOn || seriesOn || favOn || subsOn || osOn || libOn || statsOn || sitesOn || movieOn
+  const anyOn = settingsOn || addOn || taskOn || actorsOn || rankOn || seriesOn || favOn || subsOn || osOn || libOn || statsOn || sitesOn || movieOn
   ROUTE_OVERLAY = anyOn
   lockScroll(anyOn)
   /* 切页动效（2026-10-17）：进入哪个全屏页就给哪个容器挂 .fx-in，触发一次卡片 stagger 入场；
@@ -11375,6 +11473,7 @@ function route__core() {
   if (anyOn && typeof window.fxPulse === 'function') {
     try {
       if (settingsOn) window.fxPulse(spPage)
+      else if (taskOn) window.fxPulse(document.getElementById('taskPage'))
       else if (addOn) window.fxPulse(addPageEl)
       else if (actorsOn || rankOn) window.fxPulse(acPage)
       else if (movieOn) window.fxPulse(moviePage)
@@ -14293,33 +14392,29 @@ function renderAdd() {
     <div class="src-grid" id="srcCards" data-zone="src" oncontextmenu="return blankCtx(event,this)">${srcCardsCache}</div>
     <div class="src-addbar"><button class="lib-btn primary" onclick="srcPickOpen()">＋ 添加媒体源</button></div>
 
-    <!-- 任务总览（2026-12-10 新增，参照 mdc-ng 的任务面板：把「后台正在干什么」摆成一排航显）
-         四条航道 = 扫描 / 刮削 / 封面 / 预览，每条都是「状态 + 进度条 + 关键数字」。
-         数据：扫描取 /api/scan，封面取 /api/thumbs/warm，预览取 /api/previews（服务端本轮补了 run 字段），
-         刮削复用已在轮询的 history + queue —— 不额外开长轮询，页面不在时整块直接不跑。 -->
-    <h3 class="add-list-title">任务总览</h3>
-    <p class="add-hint">后台四类活儿的实时状态：<b>扫描</b>（收录目录）· <b>刮削</b>（抓元数据）· <b>封面</b>（缩略图预热）· <b>预览</b>（悬停预览片）。正在进行的那条会亮起来。</p>
-    <div class="sp-card ato-card" id="atOverview" data-mod="atoverview">
-      <div class="ato-lane" data-lane="scan">
-        <div class="ato-h"><i class="ato-dot"></i><b>媒体扫描</b><em class="ato-pill" id="atoScanPill">—</em><span class="ato-n" id="atoScanNum"></span></div>
-        <div class="ato-bar"><s id="atoScanBar" style="width:0%"></s></div>
-        <div class="ato-sub" id="atoScanSub">—</div>
-      </div>
-      <div class="ato-lane" data-lane="scrape" onclick="atTab(document.getElementById('atNFail') && document.getElementById('atNFail').textContent !== '0' ? 'fail' : 'hist')">
-        <div class="ato-h"><i class="ato-dot"></i><b>刮削</b><em class="ato-pill" id="atoScrPill">—</em><span class="ato-n" id="atoScrNum"></span></div>
-        <div class="ato-bar"><s id="atoScrBar" style="width:0%"></s></div>
-        <div class="ato-sub" id="atoScrSub">—</div>
-      </div>
-      <div class="ato-lane" data-lane="cover">
-        <div class="ato-h"><i class="ato-dot"></i><b>封面缩略图</b><em class="ato-pill" id="atoCovPill">—</em><span class="ato-n" id="atoCovNum"></span></div>
-        <div class="ato-bar"><s id="atoCovBar" style="width:0%"></s></div>
-        <div class="ato-sub" id="atoCovSub">—</div>
-      </div>
-      <div class="ato-lane" data-lane="preview">
-        <div class="ato-h"><i class="ato-dot"></i><b>预览视频</b><em class="ato-pill" id="atoPvPill">—</em><span class="ato-n" id="atoPvNum"></span></div>
-        <div class="ato-bar"><s id="atoPvBar" style="width:0%"></s></div>
-        <div class="ato-sub" id="atoPvSub">—</div>
-      </div>
+    <!-- 任务中心（2026-12-11 重做：四条航道 → 三张大卡，点一下进独立子页；封面缩略图砍掉）
+         卡片只读展示「后台正在干什么」，所有管理动作都在 #/tasks/* 子页里。
+         数据口径不变：扫描取 /api/scan，刮削复用 paintCol 已拉到的 history+queue，预览取 /api/previews。 -->
+    <h3 class="add-list-title">任务中心</h3>
+    <div class="tc-grid" id="atOverview" data-mod="atoverview">
+      <a class="tc-card" data-lane="scan" href="#/tasks/scan">
+        <div class="tc-top"><span class="tc-ico">◎</span><span class="tc-label">媒体扫描</span><em class="tc-pill" id="atoScanPill">—</em></div>
+        <div class="tc-num" id="atoScanNum">—</div>
+        <div class="tc-sub" id="atoScanSub">—</div>
+        <span class="tc-go">管理 ›</span>
+      </a>
+      <a class="tc-card" data-lane="scrape" href="#/tasks/scrape">
+        <div class="tc-top"><span class="tc-ico">⇩</span><span class="tc-label">刮削任务</span><em class="tc-pill" id="atoScrPill">—</em></div>
+        <div class="tc-num" id="atoScrNum">—</div>
+        <div class="tc-sub" id="atoScrSub">—</div>
+        <span class="tc-go">管理 ›</span>
+      </a>
+      <a class="tc-card" data-lane="preview" href="#/tasks/preview">
+        <div class="tc-top"><span class="tc-ico">▷</span><span class="tc-label">预览视频</span><em class="tc-pill" id="atoPvPill">—</em></div>
+        <div class="tc-num" id="atoPvNum">—</div>
+        <div class="tc-sub" id="atoPvSub">—</div>
+        <span class="tc-go">管理 ›</span>
+      </a>
     </div>
     <!-- 媒体源「管理」区已移到全局弹窗 #srcMgrModal（见 body 末尾附近）—— 2026-10-13 起不再就地展开 -->
     <!-- 添加媒体源：来源网格弹窗（对标网盘管理器的「添加网盘」九宫格） -->
@@ -14349,71 +14444,12 @@ function renderAdd() {
       <div class="add-actions"><span id="addStatus" class="add-status"></span></div>
     </div>
 
-    <!-- ② 刮削任务（2026-12-10 重做：四块并列看板 → 状态栏 + 单栏切换）
-         旧结构 4 个面板各占 1/4 宽，其中「排队中/刮削中」经常是空的，一半界面写着「暂无」；
-         失败信息是一整段长句平铺，看不出共性；855 条历史一次全渲染。
-         新结构：顶部状态 + 分段切换，一次只看一组；失败按原因分组，行内直接可重试。
-         容器 id 全部保留（addProg / addJobsQ·R·F / atHistTable / aqb*）——
-         __taskPoll / paintCol / aqbRefresh 等既有轮询与按钮逻辑不用改就能继续工作。 -->
-    <div class="add-tasks" id="addTasks" data-mod="addtasks" data-st="addtasks">
-          <div class="atx-h">
-            <span class="atx-dot" id="atxDot"></span>
-            <span class="atx-title">刮削任务</span>
-            <span class="atx-state" id="atxState">队列空闲</span>
-            <span class="atx-grow"></span>
-            <button class="atx-btn primary" id="atxRetryAll" onclick="__retryAllFailed()" title="把历史里所有失败的番号逐条重新排队（会先清掉它们已有的离线数据）">⟳ 重试全部失败</button>
-            <button class="atx-btn" id="addClearBtn" style="display:none" onclick="addClearDone()" title="只移除已经跑完（成功/失败）的记录，排队中和正在跑的保留">清空已完成</button>
-          </div>
-          <div class="atx-tabs" role="tablist">
-            <button class="atx-tab" data-at="run" role="tab" onclick="atTab('run')">进行中<span class="atx-n run" id="atNRun">0</span></button>
-            <button class="atx-tab" data-at="wait" role="tab" onclick="atTab('wait')">排队<span class="atx-n" id="atNWait">0</span></button>
-            <button class="atx-tab" data-at="fail" role="tab" onclick="atTab('fail')">失败<span class="atx-n bad" id="atNFail">0</span></button>
-            <button class="atx-tab" data-at="hist" role="tab" onclick="atTab('hist')">历史<span class="atx-n" id="atNHist">0</span></button>
-          </div>
-          <div class="add-queuebar" id="addQueueBar">
-            <span class="aqb-title">入库队列</span>
-            <span class="aqb-item"><b id="aqbWait">—</b> 待跑</span>
-            <span class="aqb-state" id="aqbState">连接中…</span>
-            <span class="aqb-sep">·</span>
-            <span class="aqb-item" title="本次启动以来队列跑完的条数（失败也算跑完），跟右边「失败 N」的口径不同：后者按番号去重、跨轮累计"><b id="aqbDone">—</b> 本轮已处理</span>
-            <span class="aqb-fail" id="aqbFail"></span>
-            <span class="aqb-act">
-              <button class="aqb-btn" id="aqbStop" onclick="aqbStopActive()" style="display:none" title="中止正在刮削的任务；队列里还没开始的番号不受影响">⏹ 停止正在刮的</button>
-              <button class="aqb-btn" id="aqbPause" onclick="aqbTogglePause()" title="暂停/继续队列">⏸ 暂停</button>
-              <button class="aqb-btn" onclick="aqbClear()" title="清空待跑队列（已入库的不受影响）">清空待跑</button>
-            </span>
-          </div>
-          <div class="atx-body">
-            <!-- 进行中：页内批量进度（addProg，服务端队列在刮时由 paintScrapeDetail 让位）+ 服务端在刮的每一条 -->
-            <section class="atx-pane" data-at="run">
-              <div id="addProg" class="add-prog" style="display:none">
-                <div class="ap-head">
-                  <div class="ap-title" id="addProgTitle"></div>
-                  <div class="ap-sub" id="addProgSub"></div>
-                  <span class="ap-act">
-                    <button class="ap-btn" id="addRetryBtn" style="display:none" onclick="addRetryFail()"></button>
-                    <button class="ap-btn ghost" id="addClearFailBtn" style="display:none" onclick="addClearFail()">🗑 清空失败项</button>
-                    <button class="ap-btn stop" id="addStopBtn" style="display:none" onclick="addStop()">■ 停止</button>
-                  </span>
-                </div>
-                <div class="ap-bar"><i id="addProgBar"></i></div>
-                <details class="ap-logwrap" id="addLogWrap"><summary>站点明细（诊断用 · 每站返回结果实时刷）</summary><div class="ap-log" id="addProgLog"></div></details>
-              </div>
-              <div class="ap-jobs" id="addJobsR"><div class="aq-none">载入中…</div></div>
-            </section>
-            <!-- 排队中 -->
-            <section class="atx-pane" data-at="wait">
-              <div class="ap-jobs" id="addJobsQ"><div class="aq-none">载入中…</div></div>
-            </section>
-            <!-- 失败：按原因分组（paintCol 里按 err 文案聚类），每组可整组重试 -->
-            <section class="atx-pane" data-at="fail">
-              <div class="ap-jobs" id="addJobsF"><div class="aq-none">载入中…</div></div>
-            </section>
-            <!-- 历史：表格式，先渲染 50 条 + 加载更多 -->
-            <section class="atx-pane" data-at="hist">
-              <div class="atx-hist" id="atHistTable"><div class="ah-empty">加载中…</div></div>
-            </section>
-          </div>
+    <!-- ② 刮削任务已在 2026-12-11 迁到独立子页 #/tasks/scrape（容器 #addTasks 常驻在 #taskPage 里）。
+         这里只留一句话引导；__taskPoll 等逻辑靠 id 找 DOM，搬到哪都能继续工作。 -->
+    <div class="atx-entry" onclick="location.hash='#/tasks/scrape'">
+      <span class="atx-entry-ico">⇩</span>
+      <span><b>刮削任务</b><small>队列 / 失败重试 / 历史，点此进入任务中心</small></span>
+      <span class="atx-entry-go">›</span>
     </div>
 
     <!-- ③ 媒体源：2026-10-15 起移到页面最上方（见 add-wrap 开头），此处不再重复 -->
@@ -14738,105 +14774,81 @@ window.__atRetryGroup = async function (kind) {
 const ATO_SCAN_MS = 6000
 let _atoT = 0
 function atoSet(id, txt) { const e = document.getElementById(id); if (e && e.textContent !== txt) e.textContent = txt }
-function atoBar(id, pct) {
-  const e = document.getElementById(id); if (!e) return
-  const track = e.parentNode
-  /* pct == null = 这条航道现在没有可算的进度 → 整条藏掉。
-   * 之前空闲时画一条 100% 的亮线，看着像「刚跑完/一直满着」，纯噪声。 */
-  if (pct == null) {
-    if (track && track.style.display !== 'none') { track.style.display = 'none'; e.style.width = '0%' }
-    return
-  }
-  if (track && track.style.display === 'none') track.style.display = ''
-  const w = Math.max(0, Math.min(100, pct))
-  const s = w.toFixed(1) + '%'
-  if (e.style.width !== s) e.style.width = s
-}
+/* 给三卡上状态色：idle → on(绿) / warn(琥珀) / bad(红) */
 function atoLane(id, cls) {
-  const lane = document.querySelector('#atOverview .ato-lane[data-lane="' + id + '"]')
-  if (!lane) return null
-  lane.classList.remove('on', 'warn', 'bad')
-  if (cls) lane.classList.add(cls)
-  return lane
+  const card = document.querySelector('#atOverview .tc-card[data-lane="' + id + '"]')
+  if (!card) return null
+  card.classList.remove('on', 'warn', 'bad')
+  if (cls) card.classList.add(cls)
+  return card
 }
-/* 刮削航道：caller 传已经算好的历史统计，避免再遍历一遍 855 条 */
+/* 卡片下方说明：内容没变就不写 DOM（避免轮询闪烁） */
+function atoSub(id, html) {
+  const el = document.getElementById(id)
+  if (el && el.dataset.h !== html) { el.dataset.h = html; el.innerHTML = html }
+}
+/* 刮削卡：caller 传已算好的历史统计，避免再遍历一遍 855 条。
+ * 同时把统计挂到 window.__atoScr，供 #/tasks/scrape 子页的概览条复用（同一口径）。 */
 function atoPaintScrape(st) {
   st = st || {}
+  window.__atoScr = st
   const running = (st.run || 0) > 0
   const waiting = (st.wait || 0) > 0
-  /* 有失败只上「琥珀」不上「红」：99% 成功率也挂个红灯，用户会以为整体出事了 */
+  /* 有失败只上琥珀不上红：99% 成功率挂红灯，用户会以为整体出事了 */
   atoLane('scrape', running ? 'on' : (st.fail > 0 ? 'warn' : (waiting ? 'warn' : '')))
   atoSet('atoScrPill', running ? '刮削中' : (waiting ? '排队 ' + st.wait : '空闲'))
-  atoSet('atoScrNum', (st.total || 0).toLocaleString() + ' 条记录')
+  /* 主数字：正在刮 → 进行中条数；否则 → 待处理（失败）条数；都没有 → 记录总数 */
+  const headline = running ? String(st.run) + ' 部进行中'
+    : (st.fail ? String(st.fail) + ' 部待处理'
+      : (st.total ? Number(st.total).toLocaleString() + ' 部已刮削' : '—'))
+  atoSet('atoScrNum', headline)
   const rate = st.total ? (st.ok / st.total) * 100 : 0
-  /* 进度条：正在刮 → 用「本轮队列完成度」；空闲 → 用历史成功率（一眼看质量） */
-  /* 只有真在刮的时候才有「进度」可言；空闲时成功率已经写在下面一行，不用再画条 */
-  atoBar('atoScrBar', running ? (st.qTotal ? (st.qDone / st.qTotal) * 100 : null) : null)
   const bits = []
-  bits.push('成功 <b>' + (st.ok || 0).toLocaleString() + '</b>')
-  if (st.fail) bits.push('待处理 <b style="color:#ff9c9c">' + st.fail + '</b>')
-  if (st.total) bits.push('成功率 <b>' + rate.toFixed(1) + '%</b>')
+  if (st.total) bits.push('成功 <b>' + (st.ok || 0).toLocaleString() + '</b> · 成功率 <b>' + rate.toFixed(1) + '%</b>')
+  else bits.push('还没有刮削记录')
   if (st.avgDur) bits.push('平均 <b>' + st.avgDur.toFixed(1) + 's</b>')
-  if (st.run || st.wait) bits.push('进行中 <b>' + (st.run || 0) + '</b> · 排队 <b>' + (st.wait || 0) + '</b>')
-  if (!st.total) bits.length = 0, bits.push('还没有刮削记录，填个番号或从媒体源扫一轮')
-  const sub = document.getElementById('atoScrSub')
-  if (sub) {
-    const html = bits.join('<span class="sep">·</span>')
-    if (sub.dataset.h !== html) { sub.dataset.h = html; sub.innerHTML = html }
-  }
+  if (st.wait) bits.push('排队 <b>' + st.wait + '</b>')
+  atoSub('atoScrSub', bits.join('<span class="sep">·</span>'))
+  /* 任务页正停在刮削子视图 → 概览条跟着刷新（同一份 st，零额外请求） */
+  try { if (document.getElementById('taskPage').classList.contains('open')
+        && document.getElementById('taskPage').querySelector('.tp-pane[data-tp="scrape"]').classList.contains('on')
+        && window.tpRenderScrapeOverview) window.tpRenderScrapeOverview() } catch (_) {}
 }
+/* 扫描卡：数据挂 window.__atoScan 供扫描子页复用 */
 function atoPaintScan(d) {
   d = d || {}
+  window.__atoScan = d
   const running = !!d.running
+  const phaseTxt = d.phase === 'walk' ? '遍历中' : (d.phase === 'match' ? '入库中' : (d.phase === 'preview' ? '生成预览' : '处理中'))
   atoLane('scan', running ? 'on' : (d.error ? 'bad' : ''))
-  const phaseTxt = d.phase === 'walk' ? '遍历目录' : (d.phase === 'match' ? '匹配入库' : (d.phase === 'preview' ? '生成预览' : '处理中'))
   atoSet('atoScanPill', running ? phaseTxt : (d.error ? '出错' : '空闲'))
   const vids = Number(d.videos) || 0, done = Number(d.scanned) || 0
-  atoSet('atoScanNum', running ? done.toLocaleString() + ' / ' + vids.toLocaleString() : (vids ? vids.toLocaleString() + ' 个视频' : ''))
-  atoBar('atoScanBar', running ? (vids ? (done / vids) * 100 : null) : null)
+  const libN = Number(window.__addListN) || 0
+  atoSet('atoScanNum', running ? done.toLocaleString() + ' / ' + vids.toLocaleString() : (libN ? libN.toLocaleString() + ' 部' : (vids ? vids.toLocaleString() + ' 部' : '—')))
   const bits = []
-  if (d.current) bits.push(String(d.current).replace(/</g, '&lt;'))
-  if (d.dirs) bits.push('目录 <b>' + (d.dirsTotal ? d.dirs + ' / ' + d.dirsTotal : d.dirs) + '</b>')
-  if (running && d.found != null && d.found !== vids) bits.push('已找到 <b>' + d.found + '</b>')
-  if (!running) {
-    /* 容器刚重启时 /api/scan 的计数器会归零（hasData 只代表「库里有没有数据」，不代表扫过），
-     * 这时候写「找到 0 个视频」纯属吓人 —— 有库就报库内数量，没计数器就不提。 */
-    const libN = Number(window.__addListN) || 0
-    if (libN) bits.push('库内 <b>' + libN.toLocaleString() + '</b> 部')
-    if (vids || d.dirs) bits.push('上次扫描：<b>' + vids + '</b> 个视频 · <b>' + (d.dirs || 0) + '</b> 个目录')
-    else if (libN) bits.push('需要刷新时点「重扫」')
-    else bits.push('还没有扫描过，添加媒体源后自动开始')
+  if (running) {
+    if (d.dirs) bits.push('目录 <b>' + (d.dirsTotal ? d.dirs + '/' + d.dirsTotal : d.dirs) + '</b>')
+    if (d.found != null && d.found !== vids) bits.push('已找到 <b>' + d.found + '</b>')
+    if (!bits.length) bits.push('正在准备…')
+  } else {
+    /* 容器重启后 /api/scan 计数器归零，hasData 只代表库里有数据不代表扫过 → 别写「找到 0 个视频」 */
+    if (libN) bits.push('点进管理可重扫 / 定向扫描')
+    else if (vids || d.dirs) bits.push('上次扫描：<b>' + vids + '</b> 视频 · <b>' + (d.dirs || 0) + '</b> 目录')
+    else bits.push('添加媒体源后自动开始扫描')
   }
-  if (running && !bits.length) bits.push('正在准备…')
-  const sub = document.getElementById('atoScanSub')
-  if (sub) { const html = bits.join('<span class="sep">·</span>'); if (sub.dataset.h !== html) { sub.dataset.h = html; sub.innerHTML = html } }
+  atoSub('atoScanSub', bits.join('<span class="sep">·</span>'))
 }
-function atoPaintCover(d) {
-  d = d || {}
-  const running = !!d.running
-  const total = Number(d.total) || 0, done = Number(d.done) || 0
-  atoLane('cover', running ? 'on' : '')
-  atoSet('atoCovPill', running ? '预热中' : (total ? '已完成' : '空闲'))
-  atoSet('atoCovNum', total ? done.toLocaleString() + ' / ' + total.toLocaleString() : '')
-  atoBar('atoCovBar', running && total ? (done / total) * 100 : null)
-  const bits = []
-  if (total) bits.push('生成 <b>' + done.toLocaleString() + '</b>')
-  if (d.skip) bits.push('已有 <b>' + Number(d.skip).toLocaleString() + '</b>')
-  if (d.workers) bits.push('并发 <b>' + d.workers + '</b>')
-  if (!total && !running) bits.push('缩略图按需生成，滚动到卡片时才抓')
-  const sub = document.getElementById('atoCovSub')
-  if (sub) { const html = bits.join('<span class="sep">·</span>'); if (sub.dataset.h !== html) { sub.dataset.h = html; sub.innerHTML = html } }
-}
+/* 预览卡：数据挂 window.__atoPv 供预览子页复用。封面缩略图航道已砍掉。 */
 function atoPaintPv(d, libN) {
   d = d || {}
+  window.__atoPv = Object.assign({}, d, { libN: libN })
   const run = d.run || {}
   const n = (d.codes || []).length
   const running = !!run.on
   const total = Number(run.total) || 0, done = Number(run.done) || 0
-  atoLane('preview', running ? 'on' : (run.fail ? 'warn' : ''))
+  atoLane('preview', running ? 'on' : ((run.fail || run.miss) ? 'warn' : ''))
   atoSet('atoPvPill', d.on === false ? '已关闭' : (running ? '生成中' : '空闲'))
   atoSet('atoPvNum', libN ? n.toLocaleString() + ' / ' + Number(libN).toLocaleString() + ' 部' : n.toLocaleString() + ' 部')
-  atoBar('atoPvBar', running ? (total ? (done / total) * 100 : null) : null)
   const bits = []
   if (running) {
     if (total) bits.push('本轮 <b>' + done + ' / ' + total + '</b>')
@@ -14846,10 +14858,9 @@ function atoPaintPv(d, libN) {
     if (run.fail) bits.push('失败 <b>' + run.fail + '</b>')
     if (run.miss) bits.push('没片源 <b>' + run.miss + '</b>')
   }
-  const sub = document.getElementById('atoPvSub')
-  if (sub) { const html = bits.join('<span class="sep">·</span>'); if (sub.dataset.h !== html) { sub.dataset.h = html; sub.innerHTML = html } }
+  atoSub('atoPvSub', bits.join('<span class="sep">·</span>'))
 }
-/* 只刷扫描/封面/预览这三条（刮削由 paintCol 直接推） */
+/* 只刷扫描/预览两条（刮削由 paintCol 直接推；封面已砍，不再打 /api/thumbs/warm） */
 async function atoPoll() {
   const box = document.getElementById('atOverview')
   if (!box) return
@@ -14857,13 +14868,234 @@ async function atoPoll() {
   if (now - _atoT < ATO_SCAN_MS) return
   _atoT = now
   const j = async u => { try { return await (await fetch(u, { cache: 'no-store' })).json() } catch (_) { return null } }
-  const [sc, cw, pv] = await Promise.all([j('/api/scan'), j('/api/thumbs/warm'), j('/api/previews')])
+  const [sc, pv] = await Promise.all([j('/api/scan'), j('/api/previews')])
   if (sc && sc.ok !== false) { try { atoPaintScan(sc) } catch (_) {} }
-  if (cw) { try { atoPaintCover(cw) } catch (_) {} }
   if (pv) { try { atoPaintPv(pv, Number(window.__addListN) || 0) } catch (_) {} }
+  /* 任务页正在看某个子视图时，顺带刷新它 */
+  try { if (window.tpRefresh && document.getElementById('taskPage').classList.contains('open')) window.tpRefresh() } catch (_) {}
 }
 window.atoPoll = atoPoll
 window.atoPaintScrape = atoPaintScrape
+
+/* ================= 任务中心 #/tasks/* （2026-12-11） =================
+ * 三个子视图共用 #taskPage：刮削（复用 #addTasks）/ 扫描 / 预览 / 数据源。
+ * 数据能复用就复用 window.__ato*（任务总览轮询刚算好的），不重复打接口。 */
+const TP_VIEWS = ['scrape', 'scan', 'preview', 'sources']
+let _tpCur = ''
+function tpViewFromHash() {
+  const m = String(location.hash || '').match(/^#\/tasks\/([a-z]+)/)
+  return m && TP_VIEWS.indexOf(m[1]) >= 0 ? m[1] : 'scrape'
+}
+/* 打开任务中心的某个子视图（hash 驱动，返回键回添加页） */
+function tpGo(view) {
+  if (TP_VIEWS.indexOf(view) < 0) view = 'scrape'
+  location.hash = '#/tasks/' + view
+}
+window.tpGo = tpGo
+/* 由 route__core 调用：切 .open、点亮导航、渲染当前子视图 */
+function tpRoute() {
+  const page = document.getElementById('taskPage')
+  if (!page) return false
+  const on = String(location.hash || '').indexOf('#/tasks/') === 0
+  page.classList.toggle('open', on)
+  if (!on) { _tpCur = ''; return false }
+  const view = tpViewFromHash()
+  page.querySelectorAll('.tp-nav a').forEach(a => a.classList.toggle('on', a.getAttribute('data-tp') === view))
+  page.querySelectorAll('.tp-pane').forEach(pn => pn.classList.toggle('on', pn.getAttribute('data-tp') === view))
+  if (view !== _tpCur) {
+    _tpCur = view
+    try { window.fxPulse && window.fxPulse(page.querySelector('.tp-pane.on')) } catch (_) {}
+  }
+  tpRefresh(view)
+  return true
+}
+window.tpRoute = tpRoute
+/* 刷新当前（或指定）子视图：刮削概览靠 atoPaintScrape，其余按需拉 */
+function tpRefresh(view) {
+  view = view || tpViewFromHash()
+  if (view === 'scan') tpRenderScan()
+  else if (view === 'preview') tpRenderPreview()
+  else if (view === 'sources') tpRenderSources()
+  else if (view === 'scrape') tpRenderScrapeOverview()
+}
+window.tpRefresh = tpRefresh
+
+/* ---------- 刮削子页：顶部概览条（复用 window.__atoScr）+ 数据源命中概览 ---------- */
+function tpRenderScrapeOverview() {
+  const box = document.getElementById('tpScrapeOverview')
+  if (!box) return
+  const st = window.__atoScr || {}
+  const total = st.total || 0, ok = st.ok || 0, fail = st.fail || 0
+  const rate = total ? (ok / total * 100).toFixed(1) : '0.0'
+  box.innerHTML = '<div class="tso-grid">'
+    + '<div><span>累计刮削</span><b>' + total.toLocaleString() + '</b></div>'
+    + '<div><span>成功</span><b style="color:#6ee7a8">' + ok.toLocaleString() + '</b></div>'
+    + '<div><span>待处理</span><b style="color:#ff9c9c">' + fail + '</b></div>'
+    + '<div><span>成功率</span><b>' + rate + '%</b></div>'
+    + '<div><span>平均用时</span><b>' + (st.avgDur ? st.avgDur.toFixed(1) + 's' : '—') + '</b></div>'
+    + '</div>'
+}
+/* ---------- 扫描管理 ---------- */
+async function tpRenderScan() {
+  const box = document.getElementById('tpScanBody'); if (!box) return
+  const j = async u => { try { return await (await fetch(u, { cache: 'no-store' })).json() } catch (_) { return null } }
+  const [sc, src, lib] = await Promise.all([j('/api/scan'), j('/api/sources/media'), j('/api/library')])
+  const running = !!(sc && sc.running)
+  const phase = sc && (sc.phase === 'walk' ? '遍历目录' : sc.phase === 'match' ? '匹配入库' : sc.phase === 'preview' ? '生成预览' : '处理中')
+  const vids = Number(sc && sc.videos) || 0, done = Number(sc && sc.scanned) || 0
+  const pct = running && vids ? Math.min(100, done / vids * 100) : 0
+  let h = '<h2 class="tp-sec-h">媒体扫描</h2>'
+    + '<p class="tp-sec-hint">扫描只登记视频路径，不改动原文件。可全量重扫，也可只重扫某一条已收录目录。</p>'
+  h += '<div class="tp-panel"><div class="tp-scan-top">'
+    + '<span class="tp-state ' + (running ? 'on' : '') + '">' + (running ? (phase || '扫描中') : '空闲') + '</span>'
+    + '<span class="tp-scan-meta">' + (running ? done.toLocaleString() + ' / ' + vids.toLocaleString() + ' 个视频' : '当前未在扫描') + '</span>'
+    + '<span class="tp-grow"></span>'
+    + (running
+      ? '<button class="tp-btn danger" onclick="tpScanCancel()">■ 停止扫描</button>'
+      : '<button class="tp-btn primary" onclick="tpScanAll()">↻ 全量重扫</button>')
+    + '</div>'
+    + (running ? '<div class="tp-bar"><i style="width:' + pct.toFixed(1) + '%"></i></div>' : '')
+    + (sc && sc.current ? '<div class="tp-scan-cur">当前：' + esc(String(sc.current).replace(/</g, '&lt;')) + '</div>' : '')
+    + '</div>'
+  /* 已收录目录 / 来源健康 */
+  const sources = (src && src.sources) || []
+  h += '<h3 class="tp-sec-h" style="font-size:14px;margin-top:22px">已收录来源</h3>'
+    + '<p class="tp-sec-hint">点「重扫」只刷新这一个来源根目录，其它来源不动。</p>'
+    + '<div class="tp-src-list">'
+  for (const s of sources) {
+    const hlt = s.health || {}
+    const stCls = hlt.state === 'ok' ? 'ok' : (hlt.state && hlt.state !== 'unknown' ? 'bad' : '')
+    const dirs = s.dirs || []
+    const movies = (s.stats && s.stats.movies) || 0
+    const key = s.key || s.id
+    h += '<div class="tp-src">'
+      + '<div class="tp-src-head"><span class="tp-dot ' + stCls + '"></span><b>' + esc(s.name || s.id) + '</b>'
+      + '<span class="tp-src-meta">' + movies.toLocaleString() + ' 部 · ' + dirs.length + ' 个目录</span>'
+      + '<span class="tp-grow"></span>'
+      + '<button class="tp-btn tiny" onclick="tpProbe(\'' + esc(key) + '\')">重连</button></div>'
+    if (dirs.length) {
+      h += '<div class="tp-dirs">'
+      for (const d of dirs) {
+        const dkey = d.cid != null ? String(d.cid) : (d.path || '')
+        const kind = s.kind === 'local' ? 'local' : s.kind
+        h += '<div class="tp-dir"><span class="tp-dir-path" title="' + esc(d.name || d.path || '') + '">' + esc(d.name || d.path || dkey) + '</span>'
+          + '<button class="tp-btn tiny" onclick="tpScanScope(\'' + esc(kind) + '\',\'' + esc(dkey) + '\',' + (s.acct || 1) + ')">↻ 重扫</button></div>'
+      }
+      h += '</div>'
+    }
+    h += '</div>'
+  }
+  h += '</div>'
+  box.innerHTML = h
+}
+window.tpScanAll = async function () {
+  try { await fetch('/api/import/scan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); window.jpToast('已触发全量重扫'); tpRefresh('scan') }
+  catch (e) { window.jpToast('触发失败：' + e.message) }
+}
+window.tpScanCancel = async function () {
+  try { await fetch('/api/scan/cancel', { method: 'POST' }); window.jpToast('已发送停止信号'); setTimeout(() => tpRefresh('scan'), 600) }
+  catch (e) { window.jpToast('停止失败：' + e.message) }
+}
+window.tpScanScope = async function (kind, key, acct) {
+  try {
+    const r = await (await fetch('/api/scan/scope', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind, key, acct: acct || 1 }) })).json()
+    window.jpToast(r && r.ok ? '已开始重扫这一个目录' : ('重扫失败：' + ((r && r.error) || '未知错误')))
+    setTimeout(() => tpRefresh('scan'), 700)
+  } catch (e) { window.jpToast('重扫失败：' + e.message) }
+}
+window.tpProbe = async function (key) {
+  try {
+    const r = await (await fetch('/api/srchealth/probe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key }) })).json()
+    window.jpToast(r && r.ok ? '已重新检测连接' : '检测失败'); tpRefresh('scan')
+  } catch (e) { window.jpToast('检测失败：' + e.message) }
+}
+
+/* ---------- 预览管理 ---------- */
+async function tpRenderPreview() {
+  const box = document.getElementById('tpPreviewBody'); if (!box) return
+  const d = window.__atoPv || {}
+  let j = d
+  if (!d || !d.codes) { try { j = await (await fetch('/api/previews', { cache: 'no-store' })).json() } catch (_) { j = d } }
+  j = j || {}
+  const run = j.run || {}
+  const codes = j.codes || []
+  const running = !!run.on
+  let h = '<h2 class="tp-sec-h">预览视频</h2>'
+    + '<p class="tp-sec-hint">悬停卡片时播放的短片。生成后常驻缓存，鼠标划过即播。</p>'
+  h += '<div class="tp-panel"><div class="tp-scan-top">'
+    + '<span class="tp-state ' + (running ? 'on' : (j.on === false ? '' : '')) + '">' + (j.on === false ? '已关闭' : (running ? '生成中' : '空闲')) + '</span>'
+    + '<span class="tp-scan-meta">已生成 ' + codes.length.toLocaleString() + ' 部' + (j.libN ? ' / 共 ' + Number(j.libN).toLocaleString() + ' 部' : '') + '</span>'
+    + '<span class="tp-grow"></span>'
+    + '<button class="tp-btn" onclick="tpPvWarm()">↻ 重新排队生成</button>'
+    + '</div>'
+  if (running) {
+    const pct = run.total ? Math.min(100, (run.done || 0) / run.total * 100) : 0
+    h += '<div class="tp-bar"><i style="width:' + pct.toFixed(1) + '%"></i></div>'
+      + '<div class="tp-scan-cur">本轮 ' + (run.done || 0) + ' / ' + (run.total || 0) + ' · 待跑 ' + (run.queue || 0) + '</div>'
+  } else {
+    const bits = []
+    if (run.fail) bits.push('失败 ' + run.fail)
+    if (run.miss) bits.push('没片源 ' + run.miss)
+    if (bits.length) h += '<div class="tp-scan-cur">' + bits.join(' · ') + '</div>'
+  }
+  h += '</div>'
+  h += '<div class="tp-panel"><h3 class="tp-sec-h" style="font-size:14px">手动预热</h3>'
+    + '<p class="tp-sec-hint">填番号（逗号/换行分隔），立即加入预览生成队列，最多 60 部。</p>'
+    + '<textarea id="tpPvCodes" class="tp-textarea" rows="3" placeholder="STARS-238, ABP-998, …"></textarea>'
+    + '<div style="margin-top:10px"><button class="tp-btn primary" onclick="tpPvWarmCodes()">▶ 加入预热队列</button></div></div>'
+  box.innerHTML = h
+}
+window.tpPvWarm = async function () {
+  try { const r = await (await fetch('/api/preview/warm', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json(); window.jpToast(r && r.ok ? '已重新排队' : ((r && r.error) || '失败')); setTimeout(() => tpRefresh('preview'), 700) }
+  catch (e) { window.jpToast('失败：' + e.message) }
+}
+window.tpPvWarmCodes = async function () {
+  const el = document.getElementById('tpPvCodes')
+  const codes = String(el && el.value || '').split(/[\s,，、]+/).map(x => x.trim().toUpperCase()).filter(Boolean)
+  if (!codes.length) { window.jpToast('先填番号'); return }
+  try {
+    const r = await (await fetch('/api/preview/warm', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ codes }) })).json()
+    window.jpToast(r && r.ok ? ('已加入 ' + (r.queued || codes.length) + ' 部') : ((r && r.error) || '失败'))
+    if (el) el.value = ''
+    setTimeout(() => tpRefresh('preview'), 700)
+  } catch (e) { window.jpToast('失败：' + e.message) }
+}
+
+/* ---------- 数据源管理（MDC-NG 风格：站点开关 + 命中统计 + 优先级） ---------- */
+async function tpRenderSources() {
+  const box = document.getElementById('tpSourcesBody'); if (!box) return
+  let d = {}
+  try { d = await (await fetch('/api/sources', { cache: 'no-store' })).json() } catch (_) {}
+  const list = d.sources || []
+  const rules = d.mdcRules || 0
+  let h = '<h2 class="tp-sec-h">刮削数据源</h2>'
+    + '<p class="tp-sec-hint">共 ' + list.length + ' 个站点（MDC-NG 规则 ' + rules + ' 套）。按优先级依次尝试，核心字段齐了就提前收工。开关即时生效。</p>'
+  h += '<div class="tp-panel"><div class="mdc-grid">'
+  for (const s of list) {
+    const hit = s.hits || 0
+    h += '<label class="mdc-card" title="' + esc(s.base_url || '') + '">'
+      + '<div class="mc-top"><span class="mc-name"><i class="mc-dot ' + (s.enabled ? 'ok' : '') + '"></i>' + esc(s.name || s.id) + '</span>'
+      + '<span class="mdc-sw"><input type="checkbox" data-src="' + esc(s.id) + '"' + (s.enabled ? ' checked' : '') + ' onchange="tpSrcToggle(this)"><i></i></span></div>'
+      + '<div class="mc-url">' + esc(s.base_url || '—') + '</div>'
+      + '<div class="mc-hit">历史命中 <b>' + hit + '</b> 次</div>'
+      + '</label>'
+  }
+  h += '</div><div style="margin-top:16px"><button class="tp-btn primary" onclick="tpSrcSave()">保存数据源设置</button></div></div>'
+  box.innerHTML = h
+}
+window.tpSrcToggle = function (el) {
+  const dot = el.closest('.mdc-card').querySelector('.mc-dot')
+  if (dot) dot.classList.toggle('ok', el.checked)
+}
+window.tpSrcSave = async function () {
+  const enabled = {}
+  document.querySelectorAll('#tpSourcesBody input[data-src]').forEach(el => { enabled[el.getAttribute('data-src')] = el.checked })
+  try {
+    const r = await (await fetch('/api/sources', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled }) })).json()
+    window.jpToast(r && r.ok ? '数据源设置已保存' : ((r && r.error) || '保存失败'))
+  } catch (e) { window.jpToast('保存失败：' + e.message) }
+}
 
 function addHistLoad(force) {
   const box = document.getElementById('atHistTable'); if (!box) return
@@ -25018,7 +25250,7 @@ window.setAutoDlMax = async function () {
             qTotal: Number(qd.total) || 0, qDone: Number(qd.done) || 0
           })
         } catch (_) {}
-        /* 扫描 / 封面 / 预览三条航道（自带 6s 节流，刮削那条不在这里刷） */
+        /* 扫描 / 预览两条航道（自带 6s 节流；封面已砍，刮削那条不在这里刷） */
         try { if (window.atoPoll) window.atoPoll() } catch (_) {}
       } catch (_) {}
 
@@ -27866,44 +28098,134 @@ html.softfs-open footer { display: none !important; }
       .src-hint { font-size: 12.5px; color: #8b93a7; margin-top: -2px; }
       .src-addbar { margin-top: 14px; }
 
-      /* ===== 任务总览（2026-12-10，参照 mdc-ng 任务面板：四条航道，每条=状态+进度+数字） ===== */
-      .ato-card { padding: 6px 14px; }
-      .ato-lane {
-        padding: 12px 2px 11px; border-bottom: 1px solid rgba(255,255,255,.055);
-        display: grid; grid-template-columns: 1fr; gap: 7px;
+      /* ===== 任务中心三卡（2026-12-11：简洁明了，一卡一入口，点进 #/tasks/* 子页） ===== */
+      .tc-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+      .tc-card {
+        position: relative; display: block; text-decoration: none; cursor: pointer;
+        background: var(--bg-elev, rgba(255,255,255,.035)); border: 1px solid rgba(255,255,255,.07);
+        border-radius: 14px; padding: 15px 16px 14px; min-width: 0;
+        transition: border-color .16s, transform .16s, background .16s;
       }
-      .ato-lane:last-child { border-bottom: none; }
-      .ato-lane[data-lane="scrape"] { cursor: pointer; }
-      .ato-lane[data-lane="scrape"]:hover .ato-h b { color: var(--accent); }
-      .ato-h { display: flex; align-items: center; gap: 8px; min-width: 0; }
-      .ato-h b { font-size: 13.5px; font-weight: 700; color: var(--text); white-space: nowrap; transition: color .16s; }
-      .ato-h .ato-n { margin-left: auto; font-size: 11.5px; color: var(--text-dim, #9aa); font-variant-numeric: tabular-nums; white-space: nowrap; }
-      .ato-dot { width: 7px; height: 7px; border-radius: 50%; background: #4a4a56; flex: none; }
-      .ato-lane.on .ato-dot { background: #48c78e; box-shadow: 0 0 0 3px rgba(72,199,142,.16); animation: atoPulse 1.6s ease-in-out infinite; }
-      .ato-lane.warn .ato-dot { background: #e0a63c; box-shadow: 0 0 0 3px rgba(224,166,60,.14); }
-      .ato-lane.bad .ato-dot { background: #ff6b6b; }
-      @keyframes atoPulse { 0%,100% { opacity: 1 } 50% { opacity: .35 } }
-      .ato-pill {
-        font-style: normal; font-size: 10.5px; line-height: 1.7; padding: 0 8px; border-radius: 999px;
+      .tc-card:hover { border-color: rgba(124,92,255,.4); transform: translateY(-2px); background: rgba(124,92,255,.05); }
+      .tc-card .tc-top { display: flex; align-items: center; gap: 9px; min-width: 0; }
+      .tc-ico {
+        width: 30px; height: 30px; flex: none; display: grid; place-items: center;
+        border-radius: 9px; font-size: 16px; font-weight: 700;
+        background: rgba(124,92,255,.13); color: #a68cff;
+      }
+      .tc-card[data-lane="scan"] .tc-ico { background: rgba(74,144,226,.14); color: #7db6ff; }
+      .tc-card[data-lane="preview"] .tc-ico { background: rgba(72,199,142,.13); color: #6ee7a8; }
+      .tc-label { font-size: 13.5px; font-weight: 700; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .tc-pill {
+        font-style: normal; font-size: 10.5px; line-height: 1.6; padding: 0 8px; border-radius: 999px; margin-left: auto; flex: none;
         color: var(--text-dim, #9aa); background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.09);
-        white-space: nowrap; flex: none;
+        white-space: nowrap;
       }
-      .ato-lane.on .ato-pill { color: #7fe0b0; background: rgba(72,199,142,.12); border-color: rgba(72,199,142,.3); }
-      .ato-lane.warn .ato-pill { color: #e8bc74; background: rgba(224,166,60,.12); border-color: rgba(224,166,60,.3); }
-      .ato-lane.bad .ato-pill { color: #ff9c9c; background: rgba(255,107,107,.12); border-color: rgba(255,107,107,.3); }
-      .ato-bar { height: 4px; border-radius: 999px; background: rgba(255,255,255,.06); overflow: hidden; }
-      .ato-bar s { display: block; height: 100%; width: 0; border-radius: 999px; text-decoration: none;
-        background: linear-gradient(90deg, rgba(124,92,255,.9), rgba(74,144,226,.9)); transition: width .4s ease; }
-      .ato-lane.on .ato-bar s { background: linear-gradient(90deg, #48c78e, #6ee7a8); }
-      .ato-lane.bad .ato-bar s { background: linear-gradient(90deg, #ff6b6b, #ff9a9a); }
-      .ato-sub { font-size: 11.5px; color: var(--text-dim, #9aa); line-height: 1.6; }
-      .ato-sub b { color: var(--text-2, #d6d6de); font-weight: 600; }
-      .ato-sub .sep { color: #3d3d47; margin: 0 6px; }
+      .tc-card.on .tc-pill { color: #7fe0b0; background: rgba(72,199,142,.12); border-color: rgba(72,199,142,.3); }
+      .tc-card.warn .tc-pill { color: #e8bc74; background: rgba(224,166,60,.12); border-color: rgba(224,166,60,.3); }
+      .tc-card.bad .tc-pill { color: #ff9c9c; background: rgba(255,107,107,.12); border-color: rgba(255,107,107,.3); }
+      .tc-num { margin-top: 12px; font-size: 24px; font-weight: 700; letter-spacing: -.4px; color: var(--text);
+        font-variant-numeric: tabular-nums; line-height: 1.15; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .tc-sub { margin-top: 5px; font-size: 11.5px; color: var(--text-dim, #9aa); line-height: 1.6;
+        display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 2em; }
+      .tc-sub b { color: var(--text-2, #d6d6de); font-weight: 600; }
+      .tc-go { position: absolute; right: 14px; bottom: 12px; font-size: 11px; color: var(--text-dim, #9aa); opacity: .7; }
+      .tc-card:hover .tc-go { color: #a68cff; opacity: 1; }
       @media (max-width: 700px) {
-        .ato-card { padding: 4px 12px; }
-        .ato-h b { font-size: 13px; }
-        .ato-lane { padding: 11px 0 10px; }
+        .tc-grid { grid-template-columns: 1fr; gap: 9px; }
+        .tc-card { padding: 12px 14px 11px; }
+        .tc-num { margin-top: 8px; font-size: 21px; }
       }
+
+      /* ===== 添加页 → 刮削任务入口条 ===== */
+      .atx-entry { display: flex; align-items: center; gap: 12px; margin: 14px 0 4px; padding: 13px 15px;
+        border: 1px solid rgba(255,255,255,.07); border-radius: 12px; background: var(--bg-elev, rgba(255,255,255,.035));
+        cursor: pointer; transition: border-color .16s, background .16s; }
+      .atx-entry:hover { border-color: rgba(124,92,255,.4); background: rgba(124,92,255,.05); }
+      .atx-entry-ico { width: 30px; height: 30px; flex: none; display: grid; place-items: center; border-radius: 9px;
+        background: rgba(124,92,255,.13); color: #a68cff; font-size: 16px; font-weight: 700; }
+      .atx-entry b { display: block; font-size: 13.5px; color: var(--text); }
+      .atx-entry small { display: block; font-size: 11.5px; color: var(--text-dim, #9aa); margin-top: 2px; }
+      .atx-entry-go { margin-left: auto; font-size: 20px; color: var(--text-dim, #9aa); }
+
+      /* ===== 任务中心独立页 #/tasks/* ===== */
+      .task-page { padding-top: var(--nav-h); }
+      .tp-head { display: flex; align-items: center; gap: 12px; padding: 18px 22px 6px; }
+      .tp-head h1 { font-size: 20px; font-weight: 700; margin: 0; color: var(--text); }
+      .tp-head-grow { flex: 1; }
+      .tp-head-hint { font-size: 12px; color: var(--text-dim, #9aa); }
+      .tp-nav { display: flex; gap: 4px; padding: 8px 22px 12px; border-bottom: 1px solid rgba(255,255,255,.07); overflow-x: auto; }
+      .tp-nav a { flex: none; padding: 8px 15px; border-radius: 9px; font-size: 13px; font-weight: 600; cursor: pointer;
+        color: var(--text-dim, #9aa); white-space: nowrap; transition: background .16s, color .16s; }
+      .tp-nav a:hover { background: rgba(255,255,255,.05); color: var(--text); }
+      .tp-nav a.on { background: rgba(124,92,255,.16); color: #b9a6ff; }
+      .tp-body { padding: 18px 22px 40px; }
+      .tp-pane { display: none; }
+      .tp-pane.on { display: block; animation: pageIn .18s ease; }
+      .tp-loading { padding: 40px 0; text-align: center; color: var(--text-dim, #9aa); font-size: 13px; }
+      .tp-sec-h { font-size: 15px; font-weight: 700; color: var(--text); margin: 0 0 4px; }
+      .tp-sec-hint { font-size: 12px; color: var(--text-dim, #9aa); line-height: 1.6; margin: 0 0 16px; }
+      .tp-panel { background: var(--bg-elev, rgba(255,255,255,.035)); border: 1px solid rgba(255,255,255,.07);
+        border-radius: 14px; padding: 16px 18px; margin-bottom: 16px; }
+      /* 刮削概览条 */
+      .tp-overview { margin-bottom: 16px; }
+      .tso-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
+      .tso-grid > div { background: var(--bg-elev, rgba(255,255,255,.035)); border: 1px solid rgba(255,255,255,.07);
+        border-radius: 12px; padding: 12px 14px; }
+      .tso-grid span { display: block; font-size: 11.5px; color: var(--text-dim, #9aa); }
+      .tso-grid b { display: block; font-size: 20px; margin-top: 4px; font-variant-numeric: tabular-nums; letter-spacing: -.3px; }
+      @media (max-width: 700px) { .tso-grid { grid-template-columns: repeat(3, 1fr); gap: 7px; }
+        .tso-grid b { font-size: 17px; } }
+      /* 通用按钮 */
+      .tp-btn { appearance: none; border: 1px solid rgba(255,255,255,.14); background: rgba(255,255,255,.05);
+        color: var(--text-2, #d6d6de); font: inherit; font-size: 12.5px; font-weight: 600; padding: 7px 13px;
+        border-radius: 9px; cursor: pointer; transition: background .16s, border-color .16s; white-space: nowrap; }
+      .tp-btn:hover { background: rgba(255,255,255,.1); border-color: rgba(255,255,255,.28); }
+      .tp-btn.primary { background: rgba(124,92,255,.18); border-color: rgba(124,92,255,.4); color: #b9a6ff; }
+      .tp-btn.primary:hover { background: rgba(124,92,255,.28); }
+      .tp-btn.danger { background: rgba(255,107,107,.12); border-color: rgba(255,107,107,.35); color: #ff9c9c; }
+      .tp-btn.tiny { font-size: 11px; padding: 4px 9px; border-radius: 7px; }
+      .tp-grow { flex: 1; }
+      /* 扫描/预览状态行 */
+      .tp-scan-top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+      .tp-state { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700;
+        color: var(--text-dim, #9aa); background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.09);
+        border-radius: 999px; padding: 4px 11px; }
+      .tp-state::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: #5a5a66; }
+      .tp-state.on { color: #7fe0b0; background: rgba(72,199,142,.12); border-color: rgba(72,199,142,.3); }
+      .tp-state.on::before { background: #48c78e; animation: atoPulse 1.6s ease-in-out infinite; }
+      .tp-scan-meta { font-size: 13px; color: var(--text-2, #d6d6de); font-variant-numeric: tabular-nums; }
+      .tp-bar { height: 6px; border-radius: 999px; background: rgba(255,255,255,.06); overflow: hidden; margin-top: 14px; }
+      .tp-bar i { display: block; height: 100%; border-radius: 999px; text-decoration: none;
+        background: linear-gradient(90deg, #48c78e, #6ee7a8); transition: width .4s ease; }
+      .tp-scan-cur { font-size: 11.5px; color: var(--text-dim, #9aa); margin-top: 9px; word-break: break-all; }
+      /* 来源列表 */
+      .tp-src-list { display: flex; flex-direction: column; gap: 10px; }
+      .tp-src { background: var(--bg-elev, rgba(255,255,255,.035)); border: 1px solid rgba(255,255,255,.07);
+        border-radius: 12px; padding: 12px 14px; }
+      .tp-src-head { display: flex; align-items: center; gap: 9px; }
+      .tp-src-head b { font-size: 13.5px; color: var(--text); }
+      .tp-dot { width: 7px; height: 7px; border-radius: 50%; background: #5a5a66; flex: none; }
+      .tp-dot.ok { background: #48c78e; box-shadow: 0 0 6px rgba(72,199,142,.5); }
+      .tp-dot.bad { background: #ff6b6b; }
+      .tp-src-meta { font-size: 11.5px; color: var(--text-dim, #9aa); }
+      .tp-dirs { margin-top: 9px; padding-top: 9px; border-top: 1px solid rgba(255,255,255,.055); display: flex; flex-direction: column; gap: 6px; }
+      .tp-dir { display: flex; align-items: center; gap: 10px; }
+      .tp-dir-path { font-size: 12px; color: var(--text-dim, #9aa); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+      .tp-textarea { width: 100%; box-sizing: border-box; font: inherit; font-size: 13px; padding: 10px 12px;
+        border-radius: 10px; border: 1px solid rgba(255,255,255,.12); background: var(--input-bg, rgba(255,255,255,.04));
+        color: var(--text); outline: none; resize: vertical; }
+      .tp-textarea:focus { border-color: rgba(124,92,255,.5); }
+      /* 数据源卡片命中数 */
+      .mc-hit { font-size: 11.5px; color: var(--text-dim, #9aa); margin-top: 10px; }
+      .mc-hit b { color: #a68cff; font-weight: 700; }
+      @media (max-width: 700px) {
+        .tp-head { padding: 14px 14px 4px; }
+        .tp-head-hint { display: none; }
+        .tp-nav { padding: 8px 14px 10px; }
+        .tp-body { padding: 14px 12px 32px; }
+      }
+
       .src-mgr { margin-top: 14px; }
 
       /* ===== 管理弹窗（现代化玻璃拟态） ===== */

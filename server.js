@@ -17396,9 +17396,51 @@ const server = http.createServer((req, res) => {
     if (p.startsWith('/api/missav/hls/')) return missavHlsReq(res, p, u)
     /* 数据源列表（只读）：番号外链排序 + 添加页数据源下拉用（v0.3.0 起界面不再编辑数据源） */
     if (p === '/api/sources') {
-      if (req.method !== 'GET') { res.writeHead(405); return res.end() }
       const sd = getSourcesData()
-      return json(res, { ok: true, sources: sd.sources.map(x => ({ id: x.id, name: x.name, enabled: !!x.enabled })), priorities: sd.priorities })
+      if (req.method === 'GET') {
+        /* 命中统计：从刮削历史聚合每个源的「命中/失败」次数，给任务中心数据源面板看哪个站真在干活。
+         * 历史条目字段：src（成功源 id）、scrapeTried（失败时各源原因）——只统计有明确 src 的命中，
+         * 以及失败记录里 tried 标记 ok:false 的源，避免把「从没跑过」误算成 0 命中还显示红点。 */
+        const hits = {}, miss = {}
+        try {
+          for (const h of (SCRAPE_HIST && SCRAPE_HIST.list) || []) {
+            if (!h || !h.code) continue
+            if (h.ok && h.src) { const k = String(h.src).split(' ')[0]; hits[k] = (hits[k] || 0) + 1 }
+          }
+        } catch (_) {}
+        return json(res, {
+          ok: true,
+          sources: sd.sources.map(x => ({
+            id: x.id, name: x.name, enabled: !!x.enabled,
+            base_url: x.base_url || '', layout: x.layout || '',
+            hits: hits[x.id] || 0, miss: miss[x.id] || 0
+          })),
+          priorities: sd.priorities,
+          mdcRules: (() => { try { return Object.keys(MDCNG.listRules()).length } catch (_) { return 0 } })()
+        })
+      }
+      /* POST：切换站点开关 / 保存优先级（任务中心 → 数据源面板，MDC-NG 风格即时生效）。
+       * body: { enabled: { <id>: bool, ... } } 和/或 { priorities: {...} }
+       * 只覆盖传来的字段，未提到的站点保持原样；CFG.sources 落盘后 scraper 下次取候选即生效。 */
+      if (req.method === 'POST') {
+        ;(async () => {
+          let body = {}
+          try { body = JSON.parse((await readBody(req)).toString('utf8') || '{}') } catch (_) {}
+          const cur = getSourcesData().sources
+          const byId = Object.fromEntries(cur.map(x => [x.id, x]))
+          if (body.enabled && typeof body.enabled === 'object') {
+            for (const [id, v] of Object.entries(body.enabled)) {
+              if (byId[id]) byId[id].enabled = !!v
+            }
+          }
+          CFG.sources = cur.map(x => { const o = Object.assign({}, x); delete o.__file; return o })
+          if (body.priorities && typeof body.priorities === 'object') CFG.priorities = cleanPriorities(body.priorities)
+          try { writeCfg() } catch (e) { return json(res, { ok: false, error: '保存失败：' + e.message }) }
+          return json(res, { ok: true, sources: getSourcesData().sources.map(x => ({ id: x.id, name: x.name, enabled: !!x.enabled })), priorities: getSourcesData().priorities })
+        })().catch(() => json(res, { ok: false, error: '保存失败' }))
+        return
+      }
+      res.writeHead(405); return res.end()
     }
     /* 检查更新（设置 → 关于）：?refresh=1 强制绕开 60 秒缓存；?cur=x.y.z 留给原生壳传自己的版本。
      * ⚠ 别放进 handleActorApi —— 那张白名单是刮削 / 115 那批业务接口的地盘，走那边要同时改
