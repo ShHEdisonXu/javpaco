@@ -154,7 +154,12 @@ if (dockerSrc && fs.existsSync(SERVER)) {
   const RUNTIME_OK = new Set([
     'server-config.json', 'userdata.json', 'watch.json', 'media-path.txt',
     'autoscan-state.json', 'roster-sync-state.json', 'deadlink.json',
-    'cache', 'actresses', 'actresses.json', 'sample-cache'
+    'cache', 'actresses', 'actresses.json', 'sample-cache',
+    /* mdcx-data：MDCX 离线番号库（c_number.json + mapping_*.xml + zhcdict.json），
+     * 2026-12-16 融合。属第三方资源，不进仓库也不进镜像（同 sample-cache 的合规考量），
+     * 由部署方按需注入到 /app/mdcx-data；server.js 的 mdcxTitleMap/mdcxNameMaps
+     * 对缺文件全程 try/catch 兜底，缺失只少了「在线刮削被拦时补标题/译名」的兜底，不影响主流程。 */
+    'mdcx-data'
   ])
   const src = fs.readFileSync(SERVER, 'utf8')
   const refs = new Set()

@@ -17,6 +17,7 @@
 const { test, describe } = require('node:test')
 const assert = require('node:assert/strict')
 const path = require('node:path')
+const fs = require('node:fs')
 
 const MOD = path.join(__dirname, '..', 'mdcng.js')
 const M = require(MOD)
@@ -261,9 +262,14 @@ describe('evalXPath / evalAny：XPath 求值', () => {
 })
 
 describe('规则注册表：资产体检', () => {
-  test('13 条 mdc-ng 规则全部可加载', () => {
+  /* 断言改为「规则目录里有多少 yaml，就得加载出多少条」，不再写死常数。
+   * 原写死 13，2026-12 陆续补规则到 22 条后每次都会误报；改动态后仍能在
+   * 某条 yaml 解析失败/缺 name（加载数 < 文件数）时抓住真问题。 */
+  test('mdc-ng 规则全部可加载', () => {
     const rules = quiet(() => M.listRules())
-    assert.equal(Object.keys(rules).length, 13)
+    const ruleDir = path.join(__dirname, '..', 'rules', 'mdc-ng')
+    const yamlCount = fs.readdirSync(ruleDir).filter(f => /\.ya?ml$/i.test(f)).length
+    assert.equal(Object.keys(rules).length, yamlCount, '有规则 yaml 解析失败或缺 name')
     for (const [name, r] of Object.entries(rules)) {
       assert.equal(r.name, name, '键名应与 name 一致：' + name)
       assert.ok(r.base_url, name + ' 缺 base_url')
