@@ -5963,7 +5963,9 @@ async function scanAsync(scope) {
   /* 定向扫描（scope = { roots: [{ kind:'v115'|'guangya'|'webdav', root }] }）：
    * 只 walk 收录进来的那几个网盘根，解析出条目后与既有结果合并落盘 —— 本地库与其它根一律不动。
    * 「收录新目录」和「目录旁的 ⟳ 扫描按钮」都走这条路；scope 为空 = 老的全量重扫。 */
-  scope = (scope && Array.isArray(scope.roots) && scope.roots.length) ? scope : null
+  /* scope 三种形态：null=全来源；{roots:[...]}=只扫这些网盘根；{skipNet:true}=只扫本地库。
+   * 定向的根必须非空才认，skipNet 单独认。 */
+  scope = (scope && ((Array.isArray(scope.roots) && scope.roots.length) || scope.skipNet)) ? scope : null
   const t0 = Date.now()
   scScanReset(!scope)   // !scope = 全量扫描（只有它会消费「手动重扫强制全量」那个一次性开关）
   /* 本轮扫描全程复用这一个快照：扫描是长任务，中途改设置不该让前后半程判据不一致 */
@@ -6070,7 +6072,7 @@ async function scanAsync(scope) {
     /* ---- 定向扫描：只 walk 指定的那几个网盘根（收录新目录 / 目录旁 ⟳ 按钮触发）----
      * 产出与全量 walk 完全同构的条目，V115_MAP / DAV_MAP 做**合并**而不是重建
      * （全量扫会把两个 MAP 清空重填；定向扫时其它根的条目还在用，动不得）。 */
-    if (scope) {
+    if (scope && scope.roots) {
       for (const sr of scope.roots) {
         if (SCAN.cancel) throw new Error(SCAN_CANCELLED)
         const nm = (sr.root && (sr.root.name || sr.root.path || sr.root.cid)) || '?'
@@ -6111,7 +6113,8 @@ async function scanAsync(scope) {
     }
     const wlibs = localWalkLibs(LIBS)
     if (wlibs.length < LIBS.length) console.log('[scan] 本地库跳过了 ' + (LIBS.length - wlibs.length) + ' 个被包含的根目录（避免重复遍历同一棵子树）')
-    if (!scope) for (let li = 0; li < wlibs.length; li++) {
+    /* skipNet（只扫本地）：本地库照常遍历；网盘根/115/dav 三个分支都会因 scope 非 null 而跳过 */
+    if (!scope || scope.skipNet) for (let li = 0; li < wlibs.length; li++) {
       const lib = wlibs[li]
       if (li === 0) scSrcGet('local')
       SCAN.libsDone = li; SCAN.current = path.basename(lib) || lib
@@ -6240,7 +6243,13 @@ async function scanAsync(scope) {
      * （指纹没变 → 复用、变了 → 重 match），否则既进 seed 又进 items 就是重复条目。 */
     const _scopedSet = scope ? new Set(videos) : null
     if (_scopedSet) {
-      for (const [rv, it] of _savedMap) if (!_scopedSet.has(rv) && !underCleanRoot(rv)) items.push(it)
+      for (const [rv, it] of _savedMap) {
+        if (_scopedSet.has(rv) || underCleanRoot(rv)) continue
+        /* 只扫本地（skipNet）时，本地视频走本轮重建、本地删除照常校准，所以本地旧条目不 seed；
+         * 网盘条目本轮没碰，原样保留。定向网盘扫描（非 skipNet）则照旧保留全部非 scope 条目。 */
+        if (scope.skipNet && !v115Rel(rv) && !davRel(rv)) continue
+        items.push(it)
+      }
       console.log('[scan] 定向扫描：保留既有条目 ' + items.length + ' 个')
     }
 
@@ -17745,10 +17754,26 @@ async function handleActorApi(req, res, p) {
      * 其余没变的目录跳过（这才是提速的意义）。
      * 真要「不管 tp、逐个目录重新问一遍网盘」，传 { deep: true }（前端按住 ⌥/Shift 点按钮）。 */
     const _deep = !!(body && (body.deep === true || body.deep === 1 || body.deep === '1'))
+    /* 按来源定向（2026-12-17 用户诉求）：媒体源面板里的「增量 / 深度」按钮带上 kind + acct，
+     * 只重扫这一个来源账号下的已收录目录，其它来源（含同类型的另一个账号）与本地库一律不碰。
+     * 工具栏那个不带 kind → 老的全来源行为。复用 /api/scan/scope 的定向通道（rescan({roots})），
+     * 删除校准只会摘掉本轮完整扫过的根下的旧条目，别的来源条目原样保留。 */
+    let _scope = null
+    const _kind = String((body && body.kind) || '')
+    const _acct = Math.max(1, parseInt(body && body.acct, 10) || 1)
+    if (_kind === 'pan115' || _kind === '115') {
+      const roots = v115Roots(_acct).filter(r => r && r.cid != null && r.cid !== '')
+      if (roots.length) _scope = { roots: roots.map(r => ({ kind: 'v115', root: Object.assign({}, r, { acct: _acct }) })) }
+    } else if (_kind === 'webdav' || _kind === 'guangya') {
+      const roots = davRoots(_kind, _acct)
+      if (roots.length) _scope = { roots: roots.map(r => ({ kind: _kind, root: Object.assign({}, r, { acct: _acct }) })) }
+    }
+    /* local 来源：显式只扫本地库 —— 用 scope.skipNet 标记，scanAsync 里本地照扫、三个网盘分支全跳过。 */
+    if (_kind === 'local') _scope = { skipNet: true }
     if (_deep) {
       V115_TREE_FORCE_ONCE = true
       console.log('[115] 深度重扫：本轮忽略目录树缓存，逐个目录重新读取')
-    } else {
+    } else if (!_scope) {
       /* 频率闸：刚校验完（30 秒内、无变化、无错误）又点一次 → 本地打发，一个请求都不发。
        * 这是「提速之后」必须补的一道闸 —— 扫得快不等于该扫得勤，见 scScanRecentClean 注释。 */
       const ago = scScanRecentClean()
@@ -17757,7 +17782,13 @@ async function handleActorApi(req, res, p) {
         return json(res, { ok: true, skipped: true, ago })
       }
     }
-    rescan(); return json(res, { ok: true, scanning: SCAN.running, deep: _deep })
+    if (_scope) {
+      const label = _kind === 'local' ? '本地存储'
+        : (_kind === 'pan115' || _kind === '115') ? ('115' + (_acct > 1 ? '@' + _acct : ''))
+        : (_kind === 'guangya' ? '光鸭网盘' : 'WebDAV') + (_acct > 1 ? '@' + _acct : '')
+      console.log('[scan] 按来源定向重扫：' + label + '（' + (_scope.roots ? _scope.roots.length + ' 个根' : '仅本地库') + '），其余来源不碰')
+    }
+    rescan(_scope); return json(res, { ok: true, scanning: SCAN.running, deep: _deep, scoped: !!_scope, kind: _kind, acct: _acct })
   }
   /* 番号页「📂 找媒体文件」（v0.2.29）：按番号在媒体库里找文件名/文件夹匹配的视频（手动触发，不自动跑）。
    * 场景：线上详情页推送 115 离线下载完成后，文件落进挂载目录，来这里认领绑定入库。 */

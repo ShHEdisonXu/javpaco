@@ -6330,8 +6330,8 @@ setTimeout(function () { try { window.__jpBootFlush() } catch (_) {} }, 9000)
       <div id="srcLocalCap" class="src-mgrcap"></div>
       <div class="lib-btns">
         <button class="lib-btn" onclick="srcEdit('local')">✎ 修改名称 / 目录</button>
-        <button class="lib-btn" id="rescanBtn" onclick="libRescan(this,event)" title="增量扫描：新增/删除影片后校准影片库 —— 只重新读取有变化的目录（115 靠目录时间戳剪枝、本地靠目录 mtime 缓存），未变的复用上次结果，通常几秒；会补进新片、摘掉已删除的旧片">⟳ 增量扫描</button>
-        <button class="lib-btn" id="rescanDeepBtn" onclick="libRescanDeep(this,event)" title="全部重新扫描（深度）：忽略目录缓存，逐个目录重新读取网盘/磁盘，很慢（网盘可能要几十分钟），只在怀疑漏片时才用">⟳ 全部重新扫描</button>
+        <button class="lib-btn" id="rescanBtn" onclick="window.libRescanSrc(this,event,'local',1)" title="增量扫描：只重扫本地磁盘目录（mtime 未变的跳过），补进新片、摘掉已删除的旧片；网盘来源不碰">⟳ 增量扫描</button>
+        <button class="lib-btn" id="rescanDeepBtn" onclick="window.libRescanSrcDeep(this,'local',1)" title="全部重新扫描（深度）：忽略目录缓存，逐个重扫本地磁盘目录；网盘来源不碰">⟳ 全部重新扫描</button>
         <button class="lib-btn danger" onclick="clearLibrary()">清空媒体库</button>
       </div>
       <div class="lib-mgr" id="libMgr">
@@ -6357,8 +6357,8 @@ setTimeout(function () { try { window.__jpBootFlush() } catch (_) {} }, 9000)
       <div class="lib-btns">
         <button class="lib-btn" onclick="srcEdit('pan115')">✎ 修改连接（名称 / Cookie）</button>
         <button class="lib-btn" onclick="v115LibOpen(window.JP_SRC_MGR_ACCT)">☁ 收录网盘目录</button>
-        <button class="lib-btn" onclick="window.libRescan(this,event)" title="增量扫描：只重新读取有变化的目录，补进新片、摘掉已删除的旧片">⟳ 增量扫描</button>
-        <button class="lib-btn" onclick="window.libRescanDeep(this,event)" title="全部重新扫描（深度）：忽略目录缓存，逐个目录重新读取，很慢；只在怀疑漏片时用">⟳ 全部重新扫描</button>
+        <button class="lib-btn" onclick="window.libRescanSrc(this,event,'pan115',window.JP_SRC_MGR_ACCT||1)" title="增量扫描：只重扫这个 115 账号下的已收录目录，补进新片、摘掉已删除的旧片；其它来源与本地库不碰">⟳ 增量扫描</button>
+        <button class="lib-btn" onclick="window.libRescanSrcDeep(this,'pan115',window.JP_SRC_MGR_ACCT||1)" title="全部重新扫描（深度）：忽略缓存，只重扫这个 115 账号的每个目录，很慢；只在怀疑漏片时用">⟳ 全部重新扫描</button>
       </div>
       <div id="src115Roots" class="src-roots"></div>
     </div>
@@ -6370,6 +6370,8 @@ setTimeout(function () { try { window.__jpBootFlush() } catch (_) {} }, 9000)
       <div class="lib-btns">
         <button class="lib-btn" id="srcDavEditBtn" onclick="">✎ 修改连接</button>
         <button class="lib-btn" id="srcDavAddBtn" onclick="">☁ 收录网盘目录</button>
+        <button class="lib-btn" id="srcDavRescanBtn" onclick="">⟳ 增量扫描</button>
+        <button class="lib-btn" id="srcDavRescanDeepBtn" onclick="">⟳ 全部重新扫描</button>
       </div>
       <div id="srcDavRoots" class="src-roots"></div>
     </div>
@@ -25589,15 +25591,26 @@ async function libAdd() {
  *   · 「⟳ 增量扫描」= 新增 / 删除影片后校准影片库（deep:false，只读变化目录，顺带摘掉真被删掉的旧条目）
  *   · 「⟳ 全部重新扫描」= 深度重扫（deep:true，忽略全部缓存逐个目录重读，先确认）
  * 增量按钮仍兼容 ⌥ / Shift 修饰键 → 等同深度重扫（老习惯）。 */
-async function libRescanRun(btn, deep) {
+/* kind/acct：来源面板里的按钮传进来 → 只扫这一个来源账号，不带 = 全来源（工具栏老行为）。
+ * 来源标签仅用于提示文案，让用户一眼看清「我扫的是踪去，不是 115 网盘」。 */
+function libRescanLabel(kind, acct) {
+  if (!kind) return ''
+  const n = (acct > 1) ? (' ' + acct) : ''
+  return ({ local: '本地存储', pan115: '115 网盘', '115': '115 网盘', webdav: 'WebDAV', guangya: '光鸭网盘' }[kind] || kind) + n
+}
+async function libRescanRun(btn, deep, kind, acct) {
   const b = (btn && btn.tagName) ? btn : document.getElementById(deep ? 'rescanDeepBtn' : 'rescanBtn')
   const old = b ? b.textContent : ''
+  const scoped = !!kind
+  const label = libRescanLabel(kind, acct)
   /* 深度重扫是「对 115 请求量几十倍」的动作，误触一次要多等几十分钟，先问清楚 */
-  if (deep && !confirm('全部重新扫描（深度）\n\n会忽略目录缓存，把网盘里每一个目录都重新请求一遍，对 115 的请求量是增量扫描的几十倍，可能要几十分钟。\n新增 / 删除影片后校准用「增量扫描」就够了 —— 它靠目录时间戳就能发现变化。\n\n只在「确定漏片了」的时候用。继续吗？')) return
+  if (deep && !confirm((scoped ? '「' + label + '」' : '全部来源') + '深度重扫\n\n会忽略目录缓存，把' + (scoped ? '这个来源' : '网盘') + '里每一个目录都重新请求一遍，对 115 的请求量是增量扫描的几十倍，可能要几十分钟。\n新增 / 删除影片后校准用「增量扫描」就够了。\n\n只在「确定漏片了」的时候用。继续吗？')) return
   if (b) { b.disabled = true; b.classList.add('scanning'); b.textContent = deep ? '全部重扫中…' : '增量扫描中…' }
   let r = null
   try {
-    r = await (await fetch('/api/library/rescan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ deep: deep }) })).json()
+    const body = { deep: deep }
+    if (scoped) { body.kind = kind; body.acct = parseInt(acct, 10) || 1 }
+    r = await (await fetch('/api/library/rescan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json()
   } catch (_) {}
   const ok = !!(r && r.ok)
   if (b) { b.disabled = false; b.classList.remove('scanning'); b.textContent = old || (deep ? '⟳ 全部重新扫描' : '⟳ 增量扫描') }
@@ -25606,17 +25619,25 @@ async function libRescanRun(btn, deep) {
     try { libToast('✓ ' + r.ago + ' 秒前刚扫描过且无变化，已跳过（要强制重查请点「全部重新扫描」）', 'ok', 4000) } catch (_) {}
     return
   }
+  const scopeMsg = scoped ? ('只扫「' + label + '」，其它来源不碰') : '所有来源'
   try {
-    libToast(ok ? (deep ? '✓ 已开始全部重新扫描（深度，忽略缓存，会比较慢）' : '✓ 已开始增量扫描 · 未变化的目录会自动跳过，新增与已删除的影片会自动校准')
+    libToast(ok ? ((deep ? '✓ 已开始深度重扫（' : '✓ 已开始增量扫描（') + scopeMsg + '）· 未变化的目录自动跳过')
       : '✗ 扫描失败，请重试', ok ? 'ok' : 'warn', 4000)
   } catch (_) {}
   watchScan()
 }
+/* 事件版（工具栏/右键）：不带 kind = 全来源；⌥/⇧ 修饰键仍等同深度 */
 window.libRescan = function (btn, ev) {
   const deep = !!(ev && (ev.altKey || ev.shiftKey || ev.metaKey))
   return libRescanRun(btn, deep)
 }
 window.libRescanDeep = function (btn) { return libRescanRun(btn, true) }
+/* 来源面板版：只扫该来源账号。用 libRescanSrc(btn, ev, kind, acct) 直接调，避免和工具栏混淆 */
+window.libRescanSrc = function (btn, ev, kind, acct) {
+  const deep = !!(ev && (ev.altKey || ev.shiftKey || ev.metaKey))
+  return libRescanRun(btn, deep, kind, parseInt(acct, 10) || 1)
+}
+window.libRescanSrcDeep = function (btn, kind, acct) { return libRescanRun(btn, true, kind, parseInt(acct, 10) || 1) }
 async function libRemove(btn) {
   const p = btn.dataset.p
   if (!confirm('把这个文件夹移出媒体库？\n\n' + p + '\n\n移出后会重新扫描，主页不再显示这个文件夹里的海报（文件本身不会被删除）。')) return
@@ -34546,8 +34567,15 @@ html.softfs-open footer { display: none !important; }
         DAV_BROWSE = { on: false, path: '', name: '', dirs: [], acct: DAV_MGR_ACCT }
         var eb = document.getElementById('srcDavEditBtn')
         var ab = document.getElementById('srcDavAddBtn')
+        var rb = document.getElementById('srcDavRescanBtn')
+        var rdb = document.getElementById('srcDavRescanDeepBtn')
         if (eb) eb.onclick = function () { srcEdit(kind, DAV_MGR_ACCT) }
         if (ab) ab.onclick = function () { srcDavBrowseOpen(kind, '', DAV_MGR_ACCT) }
+        /* 增量 / 深度：只重扫这一个来源账号的已收录目录，其它来源与 115 不碰 */
+        if (rb) { rb.onclick = function (ev) { if (window.libRescanSrc) window.libRescanSrc(rb, ev, kind, DAV_MGR_ACCT) }
+          rb.title = '增量扫描：只重扫这个 ' + (kind === 'guangya' ? '光鸭网盘' : 'WebDAV') + ' 账号下的已收录目录，其它来源不碰' }
+        if (rdb) { rdb.onclick = function () { if (window.libRescanSrcDeep) window.libRescanSrcDeep(rdb, kind, DAV_MGR_ACCT) }
+          rdb.title = '深度重扫：忽略缓存，只重扫这个来源账号的每个目录，很慢；只在怀疑漏片时用' }
         srcDavInfoLoad(kind, DAV_MGR_ACCT)
         srcDavRootsRender(kind, srcDavCardOf(kind, DAV_MGR_ACCT))
       }
