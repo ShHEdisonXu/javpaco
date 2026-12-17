@@ -33,13 +33,27 @@ detail:
       xpath: //div[@class="panel-body"]/div[@class="row"][3]/div[@class="col-md-12"]/text()
 
     - field: Actors
-      xpath: //b[text()="出演者"]/following-sibling::a[contains(@href, "star/")]/text()
+      # 优先取 star 链接形式的演员；若该页演员是裸文本（如 ABF-325「三佳詩 &nbsp; 三佳詩」），
+      # 退而取「出演者」后紧邻的第一个文本节点。两条按序尝试，取第一条有结果的。
+      xpath:
+        - //b[text()="出演者"]/following-sibling::a[contains(@href, "star/")]/text()
+        - //b[text()="出演者"]/following-sibling::text()[1]
       is_array: true
       processes:
+        # 去掉纯文本前缀「: 」与 &nbsp; 残留（链接形式没有冒号，不受影响）
+        - type: string
+          replace:
+            from: [": ", " ", ":"]
+            to: ""
+        # 裸文本可能一节点塞多人（全角/半角空格分隔），拆开并去重
+        - type: split
+          sep: "[\\s\u3000]+"
+        # 「名字（别名）」→ 取括号前主名；没有括号的用 keep: true 原样保留。
         - type: regex
           extract:
             pattern: (.*)（.*）
             group: 1
+            keep: true
 
     - field: Tags
       xpath: //b[text()="ジャンル"]/following-sibling::a/text()

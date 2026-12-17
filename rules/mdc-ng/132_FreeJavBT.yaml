@@ -18,6 +18,10 @@ detail:
           replace:
             from: "免費AV在線看"
             to: ""
+        - type: string
+          replace:
+            from: "無料で見る"
+            to: ""
 
     - field: Actors
       xpath: //div[@class="single-video-meta d-flex"]/div/a[@class="actress"]/text()
@@ -38,9 +42,17 @@ detail:
       xpath: //span[contains(text(), "制作") or contains(text(), "製作") or contains(text(), "メーカー")]/following-sibling::*//text()
     - field: Publisher
       xpath: //span[contains(text(), "发行") or contains(text(), "發行")]/following-sibling::*//text()
+    # 封面：新版站点把封面 img 的 class 从 video-cover rounded lazyload 改成 lazyload rounded，
+    # og:image（800×450 横版）永远存在且最稳 → 优先；保留老 class 兜底旧页面。
     - field: Cover
-      xpath: //img[@class='video-cover rounded lazyload' or @class='col-lg-2 col-md-2 col-sm-6 col-12 lazyload']/@data-src
+      xpath: //meta[@property="og:image"]/@content | //img[@class='video-cover rounded lazyload' or @class='col-lg-2 col-md-2 col-sm-6 col-12 lazyload']/@data-src
       is_url: true
+    # 横剧照：老版 a.tile-item/@href（fancybox 大图）；新版 img.card-img-top/@data-src（vod 800×450 横图）。
+    # 两个并集覆盖新旧两种页面。jdbstatic 主机在图片解密白名单内，vod 域名为明文直链。
+    # 剧照（ExtraFanart）：2026-12-14 修正 —— 新版 freejavbt 详情页已无本片剧照图库，
+    # 原 card-img-top 选择器命中的全是「同一ジャンル動画」推荐区的**别片封面**，抓进来就是错图
+    # （实测 011526-01 抓到白井ナナ等无关影片）。只保留旧版真剧照 a.tile-item；
+    # 新版无 tile-item → 本源不供剧照，交给 by_fields 里的 Javbus/avbase 兜底，宁缺勿错。
     - field: ExtraFanart
       xpath: //a[@class='tile-item']/@href
       is_url: true
@@ -51,12 +63,12 @@ detail:
             pattern: ".*preview-video.*"
             to: ""
     - field: Release
-      xpath: //span[contains(text(), "日期") or contains(text(), "発売日")]/following-sibling::*//text()
+      xpath: //span[contains(text(), "日期") or contains(text(), "発売日")]/following-sibling::*//text() | //div[contains(@class,"single-video-meta") and contains(.,"発売日")]/span[2]/text()
       processes:
         - type: date
           format: "%Y-%m-%d"
     - field: Runtime
-      xpath: //span[contains(text(), "时长") or contains(text(), "時長") or contains(text(), "収録時間")]/following-sibling::*//text()
+      xpath: //span[contains(text(), "时长") or contains(text(), "時長") or contains(text(), "収録時間")]/following-sibling::*//text() | //div[contains(@class,"single-video-meta") and contains(.,"収録時間")]/span[2]/text()
       processes:
         - type: string
           replace:
@@ -64,5 +76,12 @@ detail:
             to: ""
 
 search:
-  url: /search?wd={number}
-  detail_xpath: //div[contains(@class, "category-page")]//div[@class="card-body"]/a[contains(@href, "{number}")]/@href
+  # 双写法兜底：本站对「字母前缀 + 纯数字」的番号（Tokyo Hot 的 n1532 / 東熱 n0001 这类）
+  # 规范 URL 是 **不带横线** 的 /N1532，/N-1532 只会落到「猜你喜歡」推荐页。
+  # 而 012926-01（日期式）、FC2-4918118 又必须带横线。两种写法各试一次，谁先命中用谁。
+  url:
+    - /search?wd={number}
+    - /search?wd={serial_name}{serial_number}
+  detail_xpath:
+    - //div[contains(@class, "category-page")]//div[@class="card-body"]/a[contains(@href, "{number}")]/@href
+    - //div[contains(@class, "category-page")]//div[@class="card-body"]/a[contains(@href, "{serial_name}{serial_number}")]/@href

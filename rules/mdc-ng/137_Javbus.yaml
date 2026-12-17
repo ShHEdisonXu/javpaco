@@ -1,0 +1,82 @@
+name: Javbus
+base_url: https://www.javbus.com
+
+settings:
+  # javbus 年龄门按 Accept-Language 首语言判断：ja/en 开头 302 到 driver-verify，zh 开头放行。
+  accept_language: zh-CN,zh;q=0.9
+
+# HEYZO / CARIB / 1PONDO 等无码番号：javbus 详情页 URL 就是 /{番号}，
+# 搜索页即详情页 —— 不写 detail_xpath，靠 url_match 让引擎直接用搜索页 HTML。
+# 匿名 200 可达（2026-12-12 实测 /HEYZO-3873），无需登录/代理。
+search:
+  url: /{number}
+
+detail:
+  url_match: "/{number}"
+  rules:
+    - field: Number
+      xpath:
+        - //h3/text()
+        - //meta[@name="keywords"]/@content
+      processes:
+        - type: regex
+          extract:
+            pattern: '([A-Z0-9]+(?:-[A-Z0-9]+)*-\d+)'
+            group: 1
+            keep: true
+
+    - field: Title
+      xpath: //h3/text()
+      processes:
+        - type: regex
+          extract:
+            pattern: '^\S+\s+(.+)$'
+            group: 1
+            keep: true
+
+    - field: OriginalTitle
+      xpath: //h3/text()
+      processes:
+        - type: regex
+          extract:
+            pattern: '^\S+\s+(.+)$'
+            group: 1
+            keep: true
+
+    - field: Cover
+      xpath:
+        - //a[@class="bigImage"]/@href
+        - //a[contains(@class,"bigImage")]/img/@src
+      is_url: true
+
+    - field: Actors
+      xpath: //div[contains(@class,"star-name")]/a/text()
+      is_array: true
+
+    - field: Tags
+      xpath: //meta[@name="keywords"]/@content
+      is_array: true
+      processes:
+        - type: regex
+          replace:
+            pattern: '^[^,]+,'
+            to: ''
+
+    - field: Release
+      xpath: //meta[@name="description"]/@content
+      processes:
+        - type: regex
+          extract:
+            pattern: '【發行日期】(\d{4}-\d{2}-\d{2})'
+            group: 1
+
+    - field: Runtime
+      xpath: //meta[@name="description"]/@content
+      processes:
+        - type: regex
+          extract:
+            pattern: '【長度】(\d+)'
+            group: 1
+
+    - field: Uncensored
+      value: "无码"

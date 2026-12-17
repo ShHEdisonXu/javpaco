@@ -1,0 +1,101 @@
+name: PacoPacomama
+base_url: https://www.pacopacomama.com
+
+# pacopacomama（パコパコママ）日期式无码番号，如 032126-100（= 2026-03-21 第 100 部）。
+# 官方站是纯 Vue SPA（服务端只返回 7KB 空壳），但数据走 JSON API：
+#   /dyn/phpauto/movie_details/movie_id/{serial_name}_{serial_number}.json
+# 例：032126-100 → 032126_100.json（实测 200，完整 JSON）。
+# 图片 URL 规律固定：/moviepages/{id}/images/l_hd.jpg（横版主图）、l_thum.jpg（竖版缩略）。
+#
+# mdc-ng 引擎是 jsdom（HTML+XPath），不原生吃 JSON；但 jsdom 会把整段 JSON 当
+# body 的文本节点，用 //body/text() 取出全文，再用 regex 抠字段即可（离线实测通过）。
+search:
+  # 直接用 API 拿 JSON；{serial_name}_{serial_number} 拼出 MovieID（032126_100）
+  url: /dyn/phpauto/movie_details/movie_id/{serial_name}_{serial_number}.json
+
+detail:
+  rules:
+    - field: Number
+      value: "{serial_name}-{serial_number}"
+
+    - field: Title
+      xpath: //body/text()
+      processes:
+        - type: regex
+          extract:
+            pattern: '"Title"\s*:\s*"([^"]*)"'
+            group: 1
+
+    - field: Outline
+      xpath: //body/text()
+      processes:
+        - type: regex
+          extract:
+            pattern: '"Desc"\s*:\s*"([^"]*)"'
+            group: 1
+
+    - field: Actors
+      xpath: //body/text()
+      is_array: true
+      processes:
+        - type: regex
+          extract:
+            pattern: '"ActressesJa"\s*:\s*\[\s*"([^"]*)"'
+            group: 1
+
+    - field: Release
+      xpath: //body/text()
+      processes:
+        - type: regex
+          extract:
+            pattern: '"Release"\s*:\s*"([^"]*)"'
+            group: 1
+
+    - field: Runtime
+      xpath: //body/text()
+      processes:
+        - type: regex
+          extract:
+            pattern: '"Duration"\s*:\s*(\d+)'
+            group: 1
+        - type: number
+          divide: 60
+
+    - field: Series
+      xpath: //body/text()
+      processes:
+        - type: regex
+          extract:
+            pattern: '"Series"\s*:\s*"([^"]*)"'
+            group: 1
+
+    - field: Tags
+      xpath: //body/text()
+      is_array: true
+      processes:
+        - type: regex
+          extract:
+            pattern: '"UCNAME"\s*:\s*\[([^\]]*)\]'
+            group: 1
+        - type: string
+          replace:
+            from: '"'
+            to: ""
+
+    # 横版主图（landscape）：JSON 的 ThumbHigh 字段就是 l_hd.jpg 完整 URL
+    - field: Cover
+      xpath: //body/text()
+      is_url: true
+      processes:
+        - type: regex
+          extract:
+            pattern: '"ThumbHigh"\s*:\s*"([^"]*)"'
+            group: 1
+
+    # 竖版海报（portrait）：固定命名规律拼出来（l_thum.jpg）
+    - field: Poster
+      value: "https://www.pacopacomama.com/moviepages/{serial_name}_{serial_number}/images/l_thum.jpg"
+      is_url: true
+
+    - field: Uncensored
+      value: "无码"

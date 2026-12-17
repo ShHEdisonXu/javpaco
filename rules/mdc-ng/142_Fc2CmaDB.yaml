@@ -1,0 +1,88 @@
+name: Fc2CmaDB
+base_url: https://fc2cmadb.com
+
+# fc2cmadb.com —— FC2 专门数据库站（标题/发售日/时长/卖家/标签/封面齐全）。
+# 为什么用它：fc2_hub(javten.com) 与 fc2ppvdb 都在 Cloudflare Managed Challenge 后，
+#   本网络多出口均 403、FlareSolverr 也解不开；fc2cmadb 无 CF，匿名 200 直连可达。
+# 站点是 Laravel + Inertia SPA：没有 SSR meta，数据在
+#   <script data-page="app" type="application/json"> ... </script>
+# 且日文以 \uXXXX 转义，所以：
+#   - xpath 用 //script[@data-page="app"]/text() 取整段 JSON 文本；
+#   - processes 用引擎的 json 步骤解析 JSON 并按点路径取值（JSON.parse 顺带解码 \uXXXX）；
+#   - 标签是 [{name,pivot}] 对象数组，用 each: name 取名字。
+# 详情页 URL 即搜索 URL：/articles/{number}（only_number 会把 FC2-4903591 规范成 4903591）。
+# 实测：/articles/4903591 → 200（完整 JSON）；不存在的号 → 404。
+settings:
+  jav_number_format:
+    only_number: true
+
+search:
+  url: /articles/{number}
+
+detail:
+  url_match: /articles/
+  rules:
+    - field: Number
+      xpath: //script[@data-page="app"]/text()
+      processes:
+        - type: json
+          path: props.article.video_id
+        - type: regex
+          replace:
+            pattern: '^(\d+)$'
+            to: 'FC2-${1}'
+
+    - field: Title
+      xpath: //script[@data-page="app"]/text()
+      processes:
+        - type: json
+          path: props.article.title
+
+    - field: OriginalTitle
+      xpath: //script[@data-page="app"]/text()
+      processes:
+        - type: json
+          path: props.article.title
+
+    - field: Release
+      xpath: //script[@data-page="app"]/text()
+      processes:
+        - type: json
+          path: props.article.release_date
+
+    - field: Runtime
+      xpath: //script[@data-page="app"]/text()
+      processes:
+        - type: json
+          path: props.article.duration
+        - type: duration_to_minutes
+
+    - field: Cover
+      xpath: //script[@data-page="app"]/text()
+      is_url: true
+      processes:
+        - type: json
+          path: props.article.image_url
+        # image_url 默认是 w276 缩略图（168KB）；实测同路径 w780 为 1.2MB 大图，
+        # 直接替换宽度段提升封面清晰度（同站同文件，无需额外请求）。
+        - type: regex
+          replace:
+            pattern: '/w276/'
+            to: '/w780/'
+
+    - field: Studio
+      xpath: //script[@data-page="app"]/text()
+      processes:
+        - type: json
+          path: props.article.writer.name
+
+    - field: Tags
+      xpath: //script[@data-page="app"]/text()
+      is_array: true
+      processes:
+        - type: json
+          path: props.article.tags
+          each: name
+
+    - field: Uncensored
+      value: "无码"

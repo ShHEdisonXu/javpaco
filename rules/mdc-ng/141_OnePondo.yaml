@@ -1,0 +1,111 @@
+name: OnePondo
+base_url: https://www.1pondo.tv
+
+# 一本道（1pondo）日期式无码番号，如 032416-001（= 2016-03-24 第 001 部）。
+# 与 pacopacomama / 10musume 同属 hmm.co.jp 一套 CMS，JSON API 结构一致：
+#   /dyn/phpauto/movie_details/movie_id/{serial_name}_{serial_number}.json
+# 例：032416-001 → 032416_001.json（实测 200，6877 字节完整 JSON）。
+#
+# 图片字段（实测 032416_001）：
+#   ThumbHigh  = /moviepages/{id}/images/str.jpg    960×540 横版主图 ← fanart 用这个
+#   MovieThumb = /moviepages/{id}/images/thum_b.jpg 竖版海报
+#   SampleFiles 里是 mp4 试看片，不是图，别拿它当剧照。
+#
+# 注意：caribbeancom.com 的同一套 API 从海外 IP 一律 403（Access Unavailable 页），
+# 所以 -001 ~ -999 里属于 Caribbean 的那部分本规则救不了，只能靠别的源。
+#
+# 引擎是 jsdom（HTML+XPath），把整段 JSON 当 body 文本节点，用 //body/text() + regex 抠字段。
+search:
+  url: /dyn/phpauto/movie_details/movie_id/{serial_name}_{serial_number}.json
+
+detail:
+  rules:
+    - field: Number
+      value: "{serial_name}-{serial_number}"
+
+    - field: Title
+      xpath: //body/text()
+      processes:
+        - type: regex
+          extract:
+            pattern: '"Title"\s*:\s*"([^"]*)"'
+            group: 1
+
+    - field: Outline
+      xpath: //body/text()
+      processes:
+        - type: regex
+          extract:
+            pattern: '"Desc"\s*:\s*"([^"]*)"'
+            group: 1
+
+    - field: Actors
+      xpath: //body/text()
+      is_array: true
+      processes:
+        - type: regex
+          extract:
+            pattern: '"ActressesJa"\s*:\s*\[\s*"([^"]*)"'
+            group: 1
+
+    - field: Release
+      xpath: //body/text()
+      processes:
+        - type: regex
+          extract:
+            pattern: '"Release"\s*:\s*"([^"]*)"'
+            group: 1
+
+    - field: Runtime
+      xpath: //body/text()
+      processes:
+        - type: regex
+          extract:
+            pattern: '"Duration"\s*:\s*(\d+)'
+            group: 1
+        - type: number
+          divide: 60
+
+    - field: Series
+      xpath: //body/text()
+      processes:
+        - type: regex
+          extract:
+            pattern: '"Series"\s*:\s*"([^"]*)"'
+            group: 1
+
+    - field: Tags
+      xpath: //body/text()
+      is_array: true
+      processes:
+        - type: regex
+          extract:
+            pattern: '"UCNAME"\s*:\s*\[([^\]]*)\]'
+            group: 1
+        - type: string
+          replace:
+            from: '"'
+            to: ""
+
+    # 横版主图（960×540）：ThumbHigh 是 str.jpg 的完整 URL
+    - field: Cover
+      xpath: //body/text()
+      is_url: true
+      processes:
+        - type: regex
+          extract:
+            pattern: '"ThumbHigh"\s*:\s*"([^"]*)"'
+            group: 1
+
+    # 竖版海报：MovieThumb = thum_b.jpg
+    - field: Poster
+      xpath: //body/text()
+      is_url: true
+      processes:
+        - type: regex
+          extract:
+            pattern: '"MovieThumb"\s*:\s*"([^"]*)"'
+            group: 1
+
+    - field: Uncensored
+      value: "无码"

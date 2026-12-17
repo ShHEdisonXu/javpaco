@@ -1,0 +1,56 @@
+name: Madouqu
+base_url: https://madouqu.com
+
+# 麻豆区（WordPress）：国产/麻豆系公开站里覆盖率最高的一家（无需登录，匿名 200 直连）。
+#   搜索：/?s={number}  → 结果卡片 article.resource-card 的 a.cover-link → /video/<无横杠小写番号>/
+#   详情：h1="MDSJ0002 标题"、.category-label=出品方、.post-tag-label=女郎(演员)、time@datetime=日期
+#   封面：og:image（webp）。原图床域名 md.hm1225.cyou 现已跳转到广告页，实测 img.madouqu.com 同路径可下
+#          → 正则把任意域名前缀统一换成 https://img.madouqu.com/。
+# 番号标题前缀（MDSJ0002 / 91CM081）由 regex 去掉，只留片名。
+search:
+  url: "/?s={number}"
+  detail_xpath:
+    - //article[contains(@class,"resource-card")]//a[contains(@class,"cover-link")]/@href
+    - //div[contains(@class,"resource-grid")]//a[contains(@class,"cover-link")]/@href
+
+detail:
+  url_match: /video/
+  rules:
+    - field: Title
+      xpath:
+        - (//article[contains(@class,"type-post")])[1]//header[contains(@class,"entry-header")]/h1
+        - //h1
+      processes:
+        - type: regex
+          replace:
+            pattern: '^[A-Za-z0-9]{2,12}[-_]?[0-9]{1,6}\s*'
+            to: ''
+
+    - field: OriginalTitle
+      xpath: //meta[@property="og:title"]/@content
+
+    - field: Release
+      xpath:
+        - (//article[contains(@class,"type-post")])[1]//header[contains(@class,"entry-header")]//time/@datetime
+        - //meta[@property="article:published_time"]/@content
+      processes:
+        - type: regex
+          replace:
+            pattern: '^(\d{4}-\d{2}-\d{2}).*$'
+            to: '$1'
+
+    - field: Studio
+      xpath: (//article[contains(@class,"type-post")])[1]//a[contains(@class,"category-label")]
+
+    - field: Actors
+      xpath: (//article[contains(@class,"type-post")])[1]//a[contains(@class,"post-tag-label")]
+      is_array: true
+
+    - field: Cover
+      xpath: //meta[@property="og:image"]/@content
+      is_url: true
+      processes:
+        - type: regex
+          replace:
+            pattern: '^https?://[^/]+/'
+            to: 'https://img.madouqu.com/'

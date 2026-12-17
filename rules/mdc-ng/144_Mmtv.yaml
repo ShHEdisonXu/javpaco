@@ -1,0 +1,59 @@
+name: Mmtv
+base_url: https://7mmtv.sx
+
+# 7mmtv（https://7mmtv.sx/zh）：无码 / 無碼破解 / 国产 / VR 覆盖面很广的聚合站。
+#   2026-12-17 对 517 条失败番号抽样：无码破解 9/10（SNIS/SOE 全中）、国产 6/10（TZ/FSOG 全中）、
+#   无码 3/10（N#### / HEYZO）、无码流出 1/2、VR 1/10。
+#   搜索：GET /zh/searchall_search/all/{number}/1.html → 结果卡 <h3 class="video-title"><a href="...">
+#     · 无码/破解详情 URL 含番号（/uncensored_content/.., /reducing-mosaic_content/..）；
+#     · 国产（amateur_content/.../content.html）URL 不含番号，靠标题校验；
+#     · N#### 这类站内写成小写 n0684，且 {number} 会被拼成 N-0684 → 补一条无横杠写法。
+#   详情：h1.fullvideo-title；.fullvideo-details 下 .d-flex 三个 span = 番号/日期/时长（amateur 页无）；
+#   女優 .fullvideo-idol a；製作商 strong 后面的 a；封面 img 走 /b/ 大图（800×450 横图），无剧照。
+settings:
+  jav_number_format:
+    case: upper
+search:
+  url:
+    - /zh/searchall_search/all/{number}/1.html
+    - /zh/searchall_search/all/{serial_name}{serial_number}/1.html
+  detail_xpath: //h3[contains(@class,"video-title")]/a/@href
+
+detail:
+  url_match: _content/
+  rules:
+    - field: Title
+      xpath: //h1[contains(@class,"fullvideo-title")]
+      processes:
+        - type: regex
+          replace:
+            pattern: '^\[(?:無碼破解|无码破解|中字|中文字幕|高清)\]\s*'
+            to: ''
+        - type: regex
+          replace:
+            pattern: '^[A-Za-z0-9]{2,12}[-_]?[0-9]{1,6}\s*'
+            to: ''
+
+    - field: Release
+      xpath: (//div[contains(@class,"fullvideo-details")]/div[contains(@class,"d-flex")])[1]/span[2]
+      processes:
+        - type: regex
+          extract:
+            pattern: '(\d{4}-\d{2}-\d{2})'
+            group: 1
+
+    - field: Runtime
+      xpath: (//div[contains(@class,"fullvideo-details")]/div[contains(@class,"d-flex")])[1]/span[3]
+      processes:
+        - type: duration_to_minutes
+
+    - field: Actors
+      xpath: //div[contains(@class,"fullvideo-idol")]//a
+      is_array: true
+
+    - field: Studio
+      xpath: //div[contains(@class,"fullvideo-details")]//strong[contains(text(),"製作商")]/following::a[1]
+
+    - field: Cover
+      xpath: //img[contains(@src,"/b/")]/@src
+      is_url: true

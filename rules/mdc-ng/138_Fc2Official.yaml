@@ -1,0 +1,55 @@
+name: Fc2Official
+base_url: https://adult.contents.fc2.com
+
+settings:
+  jav_number_format:
+    only_number: true
+
+# FC2 官方站：URL = /article/{纯数字}/，匿名 200 可达（2026-12-12 实测 4890664）。
+# 搜索页即详情页 —— 不写 detail_xpath，靠 url_match 命中 /article/。
+# 官方站字段极简（无演员/标签结构化数据），权威数据 = 番号 + 标题 + 封面 + 简介。
+search:
+  url: /article/{number}/
+
+detail:
+  url_match: /article/
+  rules:
+    - field: Number
+      xpath: //meta[@property="og:title"]/@content
+      processes:
+        - type: regex
+          extract:
+            pattern: 'FC2-PPV-(\d+)'
+            group: 1
+        - type: regex
+          replace:
+            pattern: '^(\d+)$'
+            to: 'FC2-${1}'
+
+    - field: Title
+      xpath: //meta[@property="og:title"]/@content
+      processes:
+        - type: regex
+          extract:
+            pattern: '^\S+\s+(.+)$'
+            group: 1
+            keep: true
+
+    - field: OriginalTitle
+      xpath: //meta[@property="og:title"]/@content
+      processes:
+        - type: regex
+          extract:
+            pattern: '^\S+\s+(.+)$'
+            group: 1
+            keep: true
+
+    - field: Cover
+      xpath: //meta[@property="og:image"]/@content
+      is_url: true
+
+    - field: Outline
+      xpath: //meta[@property="og:description"]/@content
+
+    - field: Uncensored
+      value: "无码"

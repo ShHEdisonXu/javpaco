@@ -95,7 +95,7 @@ const RULE_ALIAS = {
   airav_io: 'Ariav_io',          // 源 id 是 airav_io，mdc-ng 里叫 Ariav_io（拼写差一个字母，模糊匹配匹配不上）
   xiao_huang_shu: 'xiaohuangshu',
   fc2_hub: 'FC2Hub',
-  Fc2: 'FC2PPVDB',               // FC2 专用库（/articles/{number}，only_number），比 javten 镜像字段全
+  Fc2: 'Fc2Official',            // FC2 官方站（/article/{数字}/，匿名 200 可用）；旧 FC2PPVDB 已 403
   miss_av: 'MissAV',
   hbox_jp: 'HBOX.JP'
 }
@@ -145,6 +145,7 @@ function baseContext(rule, code) {
     serial_name: s.serial_name,
     serial_number: s.serial_number,
     serial_number_trim_0: s.serial_number_trim_0,
+    serial_number_pad3: pad5(s.serial_number).slice(-3),   // Hey動画等固定 3 位序号路径（7 → 007）
     number_00: s.serial_name + '-' + pad5(s.serial_number),
     dmm_cid: dmmcid,
     base_url: (rule && rule.base_url) || ''
@@ -239,11 +240,19 @@ function applyProcesses(vals, processes, ctx) {
       if (p.extract) {
         const pat = strfmt(p.extract.pattern, ctx)
         const grp = p.extract.group == null ? 1 : Number(p.extract.group)
+        /* keep: true —— 没匹配上时**保留原值**而不是丢空。
+         * 默认行为（丢弃）适合「从一串文本里抠数字」这类过滤；
+         * 但对「只是想把『名字（别名）』里的括号别名去掉」就不合适了：
+         *   Jav321 的 Actors 规则正是 extract: (.*)（.*） —— 名字里没有括号的（绝大多数）
+         *   全被丢成空数组，演员一栏就永远是空的（线上 2243 部已刮的片 actors 为空）。
+         * 所以加一个显式开关，只在需要的规则里打开。 */
+        const keep = p.extract.keep === true
         arr = arr.map(v => {
           let re
-          try { re = new RegExp(pat) } catch (_) { return '' }
+          try { re = new RegExp(pat) } catch (_) { return keep ? String(v).trim() : '' }
           const m = String(v).match(re)
-          return m ? (m[grp] == null ? '' : String(m[grp]).trim()) : ''
+          if (!m) return keep ? String(v).trim() : ''
+          return m[grp] == null ? '' : String(m[grp]).trim()
         }).filter(Boolean)
       }
       if (p.replace) {
@@ -253,6 +262,19 @@ function applyProcesses(vals, processes, ctx) {
         try { re = new RegExp(pat, 'g') } catch (_) { re = null }
         if (re) arr = arr.map(v => String(v).replace(re, to)).filter(Boolean)
       }
+    } else if (t === 'split') {
+      /* split：把「一个文本节点里挤了多个人名」按分隔符拆成数组并去重。
+       * Jav321 等站点演员是裸文本「A &nbsp; B &nbsp;」而不是多个 <a>，
+       * 没有这一步就只能拿到一整串。sep 支持正则串（如 "\\s+"）或字面串。 */
+      const sep = p.sep == null ? '\\s+' : String(p.sep)
+      let re
+      try { re = new RegExp(sep) } catch (_) { re = null }
+      const out = []
+      for (const v of arr) {
+        const parts = re ? String(v).split(re) : String(v).split(sep)
+        for (const part of parts) { const s = String(part).trim(); if (s && !out.includes(s)) out.push(s) }
+      }
+      arr = out
     } else if (t === 'date') {
       arr = arr.map(v => parseDateFmt(String(v), p.format)).filter(Boolean)
     } else if (t === 'number') {
@@ -265,12 +287,46 @@ function applyProcesses(vals, processes, ctx) {
     } else if (t === 'duration_to_minutes') {
       arr = arr.map(v => {
         const s = String(v)
+        /* 冒号格式：hh:mm:ss（FC2/许多工厂站给 01:03:13）或 mm:ss（53:16）——
+         * 原逻辑只认 時間/分/秒 文案，冒号串会落到兜底取第一个数字，01:03:13 被误判成 1 分钟。 */
+        const cm = s.match(/^\s*(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?\s*$/)
+        if (cm) {
+          const a = +cm[1], b = +cm[2]
+          if (cm[3] == null) return String(a)
+          return String(Math.round((a * 3600 + b * 60 + (+cm[3])) / 60))
+        }
         let mm = s.match(/(\d+)\s*(?:時間|小时|小時|h)/i)
         let mn = s.match(/(\d+)\s*(?:分|分钟|分鐘|m)/i)
         let sec = s.match(/(\d+)\s*(?:秒|s)/i)
         if (!mm && !mn) { const d = s.match(/(\d+)/); return d ? String(d[1]) : '' }
         return String((mm ? +mm[1] * 60 : 0) + (mn ? +mn[1] : 0) + (sec && +sec[1] >= 30 ? 1 : 0))
       }).filter(Boolean)
+    } else if (t === 'json') {
+      /* json：把整段 JSON 文本（Inertia 的 data-page / SPA 内嵌数据 / API 响应）解析后按点路径取值。
+       * path: 'props.article.title'（点号分隔，数字当数组下标；path 可为数组一次取多路）。
+       * each: 数组元素是对象时（如 tags:[{name}]）取该键；不给则跳过对象项。
+       * JSON.parse 会同时解码 \uXXXX，解决「无 SSR meta、数据只在 JSON 里带转义」的站点。 */
+      const paths = Array.isArray(p.path) ? p.path : [p.path]
+      const out = []
+      for (const v of arr) {
+        let root
+        try { root = JSON.parse(String(v)) } catch (_) { continue }
+        for (const rawPath of paths) {
+          let o = root
+          for (const k of String(rawPath == null ? '' : rawPath).split('.').filter(Boolean)) {
+            if (o == null) break
+            o = o[k]
+          }
+          if (o == null) continue
+          const items = Array.isArray(o) ? o : [o]
+          for (const it of items) {
+            const s = (p.each && it && typeof it === 'object') ? it[p.each] : it
+            if (s == null || typeof s === 'object') continue
+            if (String(s).trim() !== '') out.push(String(s).trim())
+          }
+        }
+      }
+      arr = out
     }
   }
   return arr

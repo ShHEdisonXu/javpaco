@@ -1,0 +1,59 @@
+name: heydouga
+base_url: https://www.heydouga.com
+
+# Hey動画（www.heydouga.com）官方站 —— 本生素人TV（HONNAMATV）配信源。
+# 编号：HONNAMATV-{N} ↔ provider 4083 第 {N} 部，作品页 /moviepages/4083/{N 三位补零}/index.html
+#       （501 → 501、7 → 007；500 以上只到 501，502 官方 404）。旧 honnamatv 站 2025-09 已闭站。
+# 详情页：
+#   og:title = "片名 - 演员名"（h1 则是 "演员名 - 片名"，故取 og:title 去尾部演员）
+#   #movie-info 列表：配信日 / 主演（a@title，可多个）/ 提供元 / 動画再生時間（"36 分"）
+#   og:image = 横版封面 webp（960x540）；a[rel=my-gallery] = 30 张 1280x720 剧照
+# 番号不在页面上：该源在 server 端配了 disable_hash_match（按 URL 精确命中的 4083/N）。
+search:
+  url:
+    - /moviepages/4083/{serial_number_pad3}/index.html
+
+detail:
+  url_match: /moviepages/4083/
+  rules:
+    - field: Title
+      xpath: //meta[@property="og:title"]/@content
+      processes:
+        - type: regex
+          replace:
+            pattern: '\s+-\s+[^-]+$'
+            to: ''
+
+    - field: OriginalTitle
+      xpath: //meta[@property="og:title"]/@content
+
+    - field: Actors
+      xpath:
+        - //div[@id="movie-info"]//li[starts-with(normalize-space(.),"主演")]//a/@title
+        - //div[@id="movie-info"]//li[starts-with(normalize-space(.),"主演")]//a/text()
+      is_array: true
+
+    - field: Release
+      xpath: //div[@id="movie-info"]//li[starts-with(normalize-space(.),"配信日")]/span[2]/text()
+      processes:
+        - type: regex
+          replace:
+            pattern: '^(\d{4}-\d{2}-\d{2}).*$'
+            to: '$1'
+
+    - field: Studio
+      xpath: //div[@id="movie-info"]//li[starts-with(normalize-space(.),"提供元")]//a[1]/text()
+
+    - field: Runtime
+      xpath: //div[@id="movie-info"]//li[starts-with(normalize-space(.),"動画再生時間")]/span[2]/text()
+      processes:
+        - type: duration_to_minutes
+
+    - field: Cover
+      xpath: //meta[@property="og:image"]/@content
+      is_url: true
+
+    - field: ExtraFanart
+      xpath: //a[@rel="my-gallery"]/@href
+      is_array: true
+      is_url: true

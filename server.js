@@ -69,6 +69,7 @@ function writeMovieCacheFile(code, meta) {
   fs.mkdirSync(path.dirname(movieCacheFile(code)), { recursive: true })
   fs.writeFileSync(movieCacheFile(code), JSON.stringify(meta, null, 2))
   dropMovieCache(code)
+  try { if (typeof virtCacheDrop === 'function') virtCacheDrop() } catch (_) {}
 }
 
 /* 解析媒体目录：命令行参数 > media-path.txt > ~/Movies > ./media */
@@ -97,6 +98,91 @@ const UI_ROOT = __dirname
  * ⚠ 发版时三处一起改：这里、index.html 关于页写死的 v0.5.2、mac-app/build.sh 的 CFBundleShortVersionString。
  * JP_APP_VERSION 是将来给原生壳（Mac/Win）注入真实版本留的口子，注入后这里自动退让。 */
 const APP_VERSION = String(process.env.JP_APP_VERSION || '0.5.5').replace(/^v/i, '').trim()
+
+/* ============ MDCX 离线番号库（2026-12-16 从 MDCX 照抄融合）============
+ * 数据来自 MDCX 内置资源 resources/c_number/c_number.json（24748 条「番号 → 中文标题」），
+ * 纯本地、零网络，专门救「番号解析出来但在线刮削被 WAF 拦」的失败项。
+ * 与在线刮削互补：在线刮到更详细的元数据优先；这里只在没有 scrapeTitle 时兜底补标题。
+ * 数据文件放在 UI_ROOT/mdcx-data/ 下，随容器分发，不写用户缓存目录。 */
+const MDCX_DATA_DIR = path.join(UI_ROOT, 'mdcx-data')
+let MDCX_TITLE_MAP = null   // norm(番号) → 中文标题
+function mdcxTitleMap() {
+  if (MDCX_TITLE_MAP) return MDCX_TITLE_MAP
+  MDCX_TITLE_MAP = {}
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(MDCX_DATA_DIR, 'c_number.json'), 'utf8'))
+    for (const k of Object.keys(raw)) {
+      const key = norm(k)
+      if (key && !MDCX_TITLE_MAP[key] && raw[k]) MDCX_TITLE_MAP[key] = String(raw[k]).trim()
+    }
+    console.log('[mdcx] 离线番号库已加载：' + Object.keys(MDCX_TITLE_MAP).length + ' 条')
+  } catch (e) { console.log('[mdcx] 离线番号库加载失败（不影响主流程）：' + (e && e.message)) }
+  return MDCX_TITLE_MAP
+}
+
+/* MDCX 演员/标签译名映射（2026-12-16 照抄融合）：mapping_actor.xml / mapping_info.xml。
+ * 每条形如 <a zh_cn="中文" zh_tw="繁體" jp="日文" keyword=",别名1,别名2," />；
+ * MDCX 的做法是用刮到的名字去精确匹配 keyword 里任一别名，命中就输出 zh_cn。
+ * 这里把别名(去空格/大小写)→中文译名建成懒加载索引，刮削落盘时把日文演员/标签统一成中文。
+ * 只做译名文本替换，不改演员身份(头像/主页仍用原名关联)，不影响人工核对过的候选池。 */
+let MDCX_NAME_MAP = null   // { actor: {key: zh}, info: {key: zh} }
+function mdcxNameMaps() {
+  if (MDCX_NAME_MAP) return MDCX_NAME_MAP
+  MDCX_NAME_MAP = { actor: {}, info: {} }
+  const nk = s => String(s || '').toLowerCase().replace(/[\s　·・.,，]/g, '').trim()
+  const load = (file, bucket) => {
+    let xml = ''
+    try { xml = fs.readFileSync(path.join(MDCX_DATA_DIR, file), 'utf8') } catch (_) { return }
+    let hits = 0
+    const re = /<a\b([^>]*?)\/>/g
+    let am
+    while ((am = re.exec(xml))) {
+      const tag = am[1]
+      let zh = (tag.match(/zh_cn\s*=\s*"([^"]*)"/) || [])[1]
+      const kw = (tag.match(/keyword\s*=\s*"([^"]*)"/) || [])[1]
+      if (!zh || !kw) continue
+      zh = zh.trim(); if (!zh) continue
+      for (const alias of kw.split(',')) {
+        const k = nk(alias)
+        if (k && !bucket[k]) { bucket[k] = zh; hits++ }
+      }
+    }
+    return hits
+  }
+  load('mapping_actor.xml', MDCX_NAME_MAP.actor)
+  load('mapping_info.xml', MDCX_NAME_MAP.info)
+  console.log('[mdcx] 译名库已加载：演员 ' + Object.keys(MDCX_NAME_MAP.actor).length + ' 别名 → 中文 / 标签 ' + Object.keys(MDCX_NAME_MAP.info).length + ' 别名 → 中文')
+  return MDCX_NAME_MAP
+}
+/* 单个名字 → 中文译名（译名库命中才替换，未命中原样返回）。kind: 'actor' | 'info'
+ * 返回 null 表示 MDCX 规则标记为「删除」(如标签「字幕/中文字幕/中文」)，调用方应剔除该项。 */
+function mdcxLocalize(name, kind) {
+  const s = String(name == null ? '' : name).trim()
+  if (!s) return name
+  if (process.env.JAVPACO_MDCX_LOCALIZE === '0' || process.env.JAVPACO_MDCX_LOCALIZE === 'off') return s
+  try {
+    const maps = mdcxNameMaps()
+    const bucket = kind === 'info' ? maps.info : maps.actor
+    const k = String(s).toLowerCase().replace(/[\s　·・.,，]/g, '').trim()
+    const zh = bucket[k]
+    if (!zh) return s
+    /* MDCX 用 zh_cn="删除" 标记「这类标签要丢弃」；演员名不会被删，保留原名 */
+    if (/^删除$/.test(zh.trim())) return kind === 'info' ? null : s
+    return zh
+  } catch (_) { return s }
+}
+/* 数组批量译名（演员/标签）。剔除「删除」项；去重：多个别名映射到同一中文时只留一个。 */
+function mdcxLocalizeList(list, kind) {
+  if (!Array.isArray(list)) return list
+  const seen = new Set(), out = []
+  for (const x of list) {
+    const v = mdcxLocalize(x, kind)
+    if (v === null) continue                       // MDCX 标记为删除的标签
+    const kk = String(v).toLowerCase()
+    if (kk && !seen.has(kk)) { seen.add(kk); out.push(v) }
+  }
+  return out
+}
 
 /* 容器里实际挂进来的目录（读 /proc/self/mountinfo）。容器是隔离的：只看得见挂载进来的目录，
  * 本机路径（如 /Users/xxx/...）在容器内根本不存在。用于「导入视频整理」的报错提示与前端展示。 */
@@ -263,6 +349,26 @@ function cacheDir() {
     || path.join(UI_ROOT, 'cache'))
 }
 
+/* ================= 硬件转码旁挂（transcode.js） =================
+ * 唯一目的：让浏览器播不动的片（HEVC / 10bit / 4K / 高码率）由服务端用
+ * Intel QSV 硬件转码成 HLS，其余片源仍走原来的 /media/<rel> 直连/302，零改动。
+ *
+ * 设计约束（刻意的）：
+ *   ① **懒加载**：第一次遇到请求才 require，transcode.js 缺失/语法错/依赖缺失
+ *      都不会影响服务启动 —— 主服务永远能起来。
+ *   ② **失败即退回**：任何异常一律返回 false，让下面的原有路由照常处理，
+ *      行为等价于"没装这个模块"。
+ *   ③ **JP_TX=0 可整体关掉**，出问题时不用改代码，加个环境变量重启即可。
+ *   ④ 不读不写任何既有数据结构：库索引只读，分片落在 cacheDir/tx/ 下。 */
+/* 2026-12-15：硬件转码功能已按用户要求整体移除 —— 不再加载 transcode.js，
+ * /api/tx/* 与 /tx/* 一律不接管（落到下面原有路由 → 404），所有片源统一走 /media 直连/302。 */
+let TX = null
+let TX_TRIED = false
+function txModule() {
+  if (!TX_TRIED) { TX_TRIED = true; console.log('[tx] 硬件转码已移除，全部走直连/302') }
+  return null
+}
+
 /* ================= 海报悬停预览动图 =================
  * 两条来源，前端择优（2026-10-13 用户明确：只要视频切片，剧照轮播那路已删除）：
  *   ① 真实抽帧短片：实体影片（relVideo 本地文件）加入后，用 ffmpeg 抽 **6 段 × 各 1 秒**（合计 6s）
@@ -398,6 +504,7 @@ function pvWarmCodes() {
 }
 /* 启动/续跑预热。priorityCodes = 前端报来的「当前这一屏」，插到队首。 */
 function pvWarmStart(priorityCodes) {
+  return /* 线上预览地址依赖已下线的线上数据源，2026-12-13 停用；本地 ffmpeg 抽帧预览不受影响 */
   if (!previewEnabled()) return
   const pri = (Array.isArray(priorityCodes) ? priorityCodes : []).map(c => String(c || '').trim()).filter(Boolean)
   if (PVWARM.on) {
@@ -621,7 +728,9 @@ function previewSource(it) {
   if (v115Rel(rel)) {
     if (!previewNetEnabled()) return null      // 耗 115 流量，必须用户显式开
     if (!v115PickOf(rel)) return null          // 没有 pickcode 就取不到直链
-    return 'http://127.0.0.1:' + PORT + '/media/' + encMediaRel(rel)
+    /* ?relay=1：ffmpeg 自己会跟 302，但它的 UA 是 Lavf/… ，CDN 未必认；抽帧这条链路必须
+     * 由服务端带着凭据去取（默认的 302 直连只给浏览器用）。 */
+    return 'http://127.0.0.1:' + PORT + '/media/' + encMediaRel(rel) + '?relay=1'
   }
   /* WebDAV / 光鸭暂不放行：它们走 davServe 那套代理，行为还没在抽帧这条路上验证过。
    * ⚠ 判据用 davRel()：多账号前缀是 'dav@2:/' / 'gy@2:/'，老正则 /^(dav|gy):/ 会漏。 */
@@ -848,7 +957,354 @@ function genPreview(code) {
   })
 }
 
-/* ---------- 线上数据源：JavDB 直连（国内线路，不依赖任何中间服务 / 不出海） ----------
+/* ================= 抽帧任务（2026-12-14） ==================================
+ * 为什么要有它：FC2 / 探花 / 国产自制这类片子，官方站根本没有「封面」这个字段 ——
+ * FC2 上游只给 m3u8 的视频封面（几百部回落到同一张兜底图，墙上全是同一张脸），
+ * 探花/国产自制压根没有官方封面站。唯一稳的来源是片源自己：
+ * 从视频里等距抽 10 帧 → 既是剧照，也能直接挑一帧当横版/竖版封面。
+ *
+ * 关键设计（都有踩坑理由，别随意改）：
+ *   · 10 次「-ss 输入端 seek + 单帧」，跟悬停预览 hprvStarts 同一套做法。整部顺序解码
+ *     一遍对 115 片源就是几个 GB 流量，一次 seek 只读目标附近的几百 KB。
+ *   · 帧文件落 images/frameNN.jpg，与 poster.jpg / fanart.jpg 同目录 → 静态直出，
+ *     前端一条 /cache/movies/<番号>/images/frameNN.jpg 就能显示，不必再开取图接口。
+ *   · meta.images.samples 原本为空才用这 10 帧填剧照：已经有官方剧照的片子不覆盖。
+ *   · 选封面 = 复制/裁剪出 poster.jpg|fanart.jpg，再打 imgFix 版本戳 + patchDataItem，
+ *     不整库重扫就能在墙上看到新封面（withVer 靠 imgFix 换 URL，绕开浏览器旧缓存）。
+ *   · 115 片源在这里**不看** uiPrefs.pvNet 开关：那是「自动预热」的省流量闸，
+ *     本任务是用户点了按钮才跑，属于明确意图；流量提示写在面板上。
+ * ------------------------------------------------------------------------ */
+const FR_N = 10                 // 每部抽几帧（用户口径：平均时段十帧）
+const FR_W = 1280               // 抽帧宽度：横版墙够清晰，竖版裁完约 480×720
+const FR_MAX_TRY = 200          // 单次最多排多少部，防止一键把整库 115 片源全撞一遍
+const FR_MIN_BYTES = 6000       // 小于这个字节数的帧当失败（黑场帧也会有几 KB）
+let FR_QUEUE = [], FR_RUN = false, FR_STOP = false, FR_CUR = ''
+const FR_STAT = { total: 0, done: 0, fail: 0 }
+const FR_JOBS = new Map()       // code → { code, title, state, frames:[web], err, at }
+const FR_ELIG = { at: 0, list: null }
+
+/* 服务重启后 FR_JOBS 是空的，面板会「一片空白」——用户看不出昨天抽的那些还在不在。
+ * 第一次访问面板时扫一遍缓存目录，把已经有 frame01.jpg 的条目补回来（只读目录名，不读文件）。
+ * 5000 个目录约 100ms，且只做一次。 */
+let FR_SEEDED = false
+function frSeedJobs() {
+  if (FR_SEEDED) return
+  FR_SEEDED = true
+  try {
+    const root = path.join(cacheDir(), 'movies')
+    for (const d of fs.readdirSync(root)) {
+      if (FR_JOBS.size >= 200) break
+      const imgDir = path.join(root, d, 'images')
+      let has = false
+      try { has = fs.statSync(path.join(imgDir, frName(1))).size > 0 } catch (_) { has = false }
+      if (!has) continue
+      const frames = []
+      for (let i = 1; i <= FR_N; i++) {
+        try { if (fs.statSync(path.join(imgDir, frName(i))).size >= FR_MIN_BYTES) frames.push(frWeb(d, i)) } catch (_) {}
+      }
+      const it = (DATA && DATA.items || []).find(x => x.code === d)
+      FR_JOBS.set(d, { code: d, title: (it && it.title) || '', state: frames.length ? 'ok' : 'fail', frames, err: frames.length ? '' : '帧文件缺失', at: 0 })
+    }
+    if (FR_JOBS.size) console.log('[frames] 从缓存认出 ' + FR_JOBS.size + ' 部已抽过帧的片子')
+  } catch (_) {}
+}
+/* ⚠ 缓存目录名必须跟 movieCacheFile() 完全同一套（原样 code，只把 \w.- 以外的字符换掉）：
+ * FC2 的条目 code 是 'FC2-4903591'（带连字符），缓存目录也叫这个；用 bare() 去掉连字符会
+ * 新建出一个平行的空目录 —— 帧写进去了、meta 写进去了，但 enrichFromCache 读的是带连字符那份，
+ * data.json 里永远看不到封面（第一版就是这么白干一轮的）。 */
+function frKey(code) { return String(code == null ? '' : code).replace(/[^\w.-]/g, '_') }
+function frDir(code) { return path.join(cacheDir(), 'movies', frKey(code), 'images') }
+function frName(i) { return 'frame' + String(i).padStart(2, '0') + '.jpg' }
+function frWeb(code, i) { return '/cache/movies/' + frKey(code) + '/images/' + frName(i) }
+/* 用户手输的番号可能写成 FC24890664 / fc2-4890664，统一解析回 DATA 里那条的原始 code */
+function frFindItem(code) {
+  const items = (DATA && DATA.items) || []
+  const c = String(code || '').trim()
+  if (!c) return null
+  return items.find(x => x.code === c) || items.find(x => bare(x.code) === bare(c)) || null
+}
+
+/* 抽帧输入源：与 previewSource 同口径，只是不吃 pvNet 那道闸（见文件头说明） */
+function frameSource(it) {
+  const rel = String((it && it.relVideo) || '')
+  if (!rel || /^web:\/\//i.test(rel)) return null
+  if (v115Rel(rel)) {
+    if (!v115PickOf(rel)) return null
+    return 'http://127.0.0.1:' + PORT + '/media/' + encMediaRel(rel) + '?relay=1'
+  }
+  if (davRel(rel)) return null
+  let fp = null
+  try { fp = safeMediaPath(rel) } catch (_) { fp = null }
+  return (fp && fs.existsSync(fp)) ? fp : null
+}
+function frIsGuochan(it) {
+  const s = String((it && (it.relVideo || '')) || '') + ' ' + String((it && it.title) || '') + ' ' + String((it && it.studio) || '')
+  return /探花|国产|自拍|传媒|麻豆|果冻|精东|天美|星空传媒|蜜桃|swag|精东影业/i.test(s)
+}
+/* 缺封面的口径：竖版/横版任一缺 → 都算缺口（detail 页还能手动换其中一版） */
+function frNeedOf(it) {
+  const p = !!(it.webPoster || it.relPoster), f = !!(it.webFanart || it.relFanart)
+  if (p && f) return null
+  return p ? 'fanart' : f ? 'poster' : 'both'
+}
+/* 候选清单：缺封面 + 有可抽的片源，一趟同时算 all / fc2 / guochan 三档 */
+function frEligScan() {
+  const out = { all: [], fc2: [], guochan: [] }
+  for (const it of ((DATA && DATA.items) || [])) {
+    if (!it || it.virtual) continue
+    const code = String(it.code || '')
+    if (!code) continue
+    const need = frNeedOf(it)
+    if (!need) continue
+    const src = frameSource(it)
+    if (!src) continue
+    const row = { code, title: String(it.title || '').slice(0, 90), need, net: v115Rel(it.relVideo) ? 1 : 0 }
+    out.all.push(row)
+    if (/^FC2/i.test(code)) out.fc2.push(row)
+    if (frIsGuochan(it)) out.guochan.push(row)
+  }
+  return out
+}
+/* 「封面重复」：多部片子共用同一张 fanart.jpg 的那批（用户报的「FC2 封面都一样」就是这个）。
+ * 判定用 md5 分组，但先用文件大小筛一遍 —— 只有「同尺寸 ≥3 份」的才值得读盘算 md5，
+ * 5000 个目录只 stat 不读，几百毫秒；真正的 md5 只算几十个文件。结果缓存 5 分钟。 */
+let FR_DUP = { at: 0, list: [] }
+const FR_DUP_MIN = 3
+function frDupCovers() {
+  if (Date.now() - FR_DUP.at < 300000) return FR_DUP.list
+  FR_DUP.at = Date.now()
+  const root = path.join(cacheDir(), 'movies')
+  let dirs = []
+  try { dirs = fs.readdirSync(root) } catch (_) { return (FR_DUP.list = []) }
+  const bySize = new Map()
+  for (const d of dirs) {
+    const f = path.join(root, d, 'images', 'fanart.jpg')
+    try {
+      const st = fs.statSync(f)
+      if (st.size < 3000) continue
+      const a = bySize.get(st.size) || []
+      a.push(d); bySize.set(st.size, a)
+    } catch (_) {}
+  }
+  const dupDirs = new Set()
+  for (const [sz, list] of bySize) {
+    if (list.length < FR_DUP_MIN || list.length > 400) continue
+    const byHash = new Map()
+    for (const d of list) {
+      let h = ''
+      try { h = crypto.createHash('md5').update(fs.readFileSync(path.join(root, d, 'images', 'fanart.jpg'))).digest('hex') } catch (_) { continue }
+      const a = byHash.get(h) || []
+      a.push(d); byHash.set(h, a)
+    }
+    for (const [, ds] of byHash) if (ds.length >= FR_DUP_MIN) for (const d of ds) dupDirs.add(d)
+  }
+  const out = []
+  for (const d of dupDirs) {
+    const it = frFindItem(d)
+    if (!it || it.virtual) continue
+    if (!frameSource(it)) continue
+    out.push({ code: String(it.code), title: String(it.title || '').slice(0, 90), need: 'fanart', net: v115Rel(it.relVideo) ? 1 : 0 })
+  }
+  if (out.length) console.log('[frames] 封面重复：' + out.length + ' 部共用同一张横版图')
+  FR_DUP.list = out
+  return out
+}
+/* 候选清单缓存 20s：面板每 2 秒刷一次，5144 条逐条 stat 存在性没必要每次都来一遍 */
+function frEligCached() {
+  if (FR_ELIG.list && Date.now() - FR_ELIG.at < 20000) return FR_ELIG.list
+  try { FR_ELIG.list = frEligScan() } catch (e) { console.log('[frames] 候选统计失败：' + (e && e.message)); FR_ELIG.list = FR_ELIG.list || { all: [], fc2: [], guochan: [] } }
+  try { FR_ELIG.list.dup = frDupCovers() } catch (_) { FR_ELIG.list.dup = [] }
+  FR_ELIG.at = Date.now()
+  return FR_ELIG.list
+}
+/* 10 个采样点：片头 3%（黑场/Logo）、片尾 3%（字幕）留白，中间等距 */
+function frTimes(dur, n) {
+  const lo = Math.max(3, Math.min(dur * 0.03, 40))
+  const hi = Math.max(lo + 1, dur - Math.min(dur * 0.03, 40))
+  if (n <= 1) return [(lo + hi) / 2]
+  const out = []
+  for (let i = 0; i < n; i++) out.push(lo + (hi - lo) * i / (n - 1))
+  return out
+}
+function frFf(args, to) {
+  return new Promise(res => {
+    execFile(ffBin('ffmpeg'), args, { timeout: to, killSignal: 'SIGKILL' }, err => res(err || null))
+  })
+}
+/* 抽一部的 10 帧。返回 { ok, n, err } —— 少于 5 帧算失败（中途 115 断流/权限变卦） */
+function frGrab(code, video) {
+  return new Promise(res => {
+    execFile(ffBin('ffprobe'), ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nokey=1:noprint_wrappers=1', video],
+      { timeout: 40000 }, (e, so) => {
+        const dur = parseFloat(String(so || ''))
+        if (e || !isFinite(dur) || dur < 60) return res({ ok: false, n: 0, err: '取时长失败或片子短于 1 分钟' })
+        const dir = frDir(code)
+        try { fs.mkdirSync(dir, { recursive: true }) } catch (_) {}
+        const ts = frTimes(dur, FR_N)
+        let i = 0, got = 0, lastErr = ''
+        const step = () => {
+          if (FR_STOP) return res({ ok: false, n: got, err: '已停止', stop: true })
+          if (i >= ts.length) return res({ ok: got >= 5, n: got, err: got >= 5 ? '' : (lastErr || '帧太少') })
+          const idx = i + 1
+          i++
+          const out = path.join(dir, frName(idx))
+          /* -ss 放在 -i 前 = 输入端快速 seek（不必从 0 解码）；单帧、缩到 1280 宽 */
+          const args = ['-y', '-ss', ts[idx - 1].toFixed(1), '-i', video, '-frames:v', '1',
+            '-vf', 'scale=' + FR_W + ':-2', '-q:v', '3', out]
+          frFf(args, 90000).then(err => {
+            let good = !err
+            try { good = good && fs.statSync(out).size >= FR_MIN_BYTES } catch (_) { good = false }
+            if (good) got++
+            else { lastErr = err ? String(err.message || err).slice(0, 80) : '帧文件太小'; try { fs.unlinkSync(out) } catch (_) {} }
+            step()
+          })
+        }
+        step()
+      })
+  })
+}
+/* ---------- 详情页手动「随机抽 10 帧」（2026-12-17） ----------
+ * 和批量补封面的等距抽帧不同：把可取区间（去掉片头片尾各 3%）均分 10 段，每段随机取一点 →
+ * 既随机又覆盖全片。结果写成 images/rand01..10.jpg（与 frameNN.jpg 分开，互不覆盖）。 */
+function rdName(i) { return 'rand' + String(i).padStart(2, '0') + '.jpg' }
+function rdTimes(dur, n) {
+  const lo = Math.max(3, Math.min(dur * 0.03, 40))
+  const hi = Math.max(lo + 1, dur - Math.min(dur * 0.03, 40))
+  const span = hi - lo, out = []
+  for (let i = 0; i < n; i++) {
+    const a = lo + span * i / n, b = lo + span * (i + 1) / n
+    out.push(a + Math.random() * Math.max(0, b - a))
+  }
+  return out
+}
+function frGrabRandom(code, video) {
+  return new Promise(res => {
+    execFile(ffBin('ffprobe'), ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nokey=1:noprint_wrappers=1', video],
+      { timeout: 40000 }, (e, so) => {
+        const dur = parseFloat(String(so || ''))
+        if (e || !isFinite(dur) || dur < 15) return res({ ok: false, n: 0, err: '取时长失败或片子太短' })
+        const dir = frDir(code)
+        try { fs.mkdirSync(dir, { recursive: true }) } catch (_) {}
+        const ts = rdTimes(dur, FR_N)
+        const stamp = Date.now()
+        const list = []
+        let i = 0, got = 0, lastErr = ''
+        const step = () => {
+          if (i >= ts.length) {
+            const web = list.map(x => ({ i: x.i, t: x.t, url: '/cache/movies/' + frKey(code) + '/images/' + rdName(x.i) + '?v=' + stamp }))
+            return res({ ok: got >= 5, n: got, web, err: got >= 5 ? '' : (lastErr || '帧太少') })
+          }
+          const idx = i + 1, t = ts[i]; i++
+          const out = path.join(dir, rdName(idx))
+          frFf(['-y', '-ss', t.toFixed(1), '-i', video, '-frames:v', '1', '-vf', 'scale=' + FR_W + ':-2', '-q:v', '3', out], 90000).then(err => {
+            let good = !err
+            try { good = good && fs.statSync(out).size >= FR_MIN_BYTES } catch (_) { good = false }
+            if (good) { got++; list.push({ i: idx, t: Math.round(t) }) }
+            else { lastErr = err ? String(err.message || err).slice(0, 80) : '帧文件太小'; try { fs.unlinkSync(out) } catch (_) {} }
+            step()
+          })
+        }
+        step()
+      })
+  })
+}
+/* 把抽好的帧写进 meta（剧照位）+ 打版本戳，让页面立刻能看到 */
+function frCommitFrames(code, n) {
+  const web = []
+  for (let i = 1; i <= n; i++) { try { if (fs.statSync(path.join(frDir(code), frName(i))).size >= FR_MIN_BYTES) web.push(frWeb(code, i)) } catch (_) {} }
+  if (!web.length) return []
+  const meta = readMovieCache(code) || {}
+  const im = meta.images || (meta.images = {})
+  im.frames = web
+  /* 已经有剧照的不动：官方剧照比抽帧画面更「官方」，别拿它顶掉 */
+  if (!(im.samples || []).length) im.samples = web.slice()
+  meta.imgFix = Date.now()
+  try { writeMovieCacheFile(code, meta); patchDataItem(code) } catch (e) { console.log('[frames] 写 meta 失败 ' + code + '：' + (e && e.message)) }
+  return web
+}
+/* 队列泵：串行跑，一部 10 帧（本地 3~10s，115 约 20~40s） */
+function frPump() {
+  if (FR_RUN) return
+  FR_RUN = true; FR_STOP = false
+  const step = () => {
+    if (FR_STOP || !FR_QUEUE.length) {
+      FR_RUN = false; FR_CUR = ''; FR_STOP = false
+      console.log('[frames] 本轮结束：成功 ' + FR_STAT.done + ' 失败 ' + FR_STAT.fail + ' 剩余 ' + FR_QUEUE.length)
+      return
+    }
+    if (FFMPEG_OK !== true) {
+      if (FFMPEG_OK === null) { setTimeout(step, 2500); return }
+      FR_QUEUE = []; FR_RUN = false; FR_CUR = ''
+      console.log('[frames] 没有 ffmpeg，任务取消')
+      return
+    }
+    const code = FR_QUEUE.shift()
+    FR_CUR = code
+    const it = frFindItem(code)
+    const video = frameSource(it)
+    const job = FR_JOBS.get(code) || { code, title: (it && it.title) || '', at: 0 }
+    FR_JOBS.set(code, job)
+    if (!video) {
+      job.state = 'fail'; job.err = '没有可抽的片源（115 pickcode 缺失 / 文件不存在）'; job.at = Date.now()
+      FR_STAT.fail++
+      return setTimeout(step, 200)
+    }
+    job.state = 'run'; job.err = ''; job.at = Date.now()
+    console.log('[frames] ▶ ' + code + (v115Rel(it.relVideo) ? ' [115 中转]' : ' [本地]'))
+    frGrab(code, video).then(r => {
+      if (r.stop) { job.state = 'stop'; job.at = Date.now(); return step() }
+      if (r.ok) {
+        job.frames = frCommitFrames(code, FR_N)
+        job.state = 'ok'; job.at = Date.now()
+        FR_STAT.done++
+        console.log('[frames] ✓ ' + code + ' ' + job.frames.length + ' 帧')
+      } else {
+        job.state = 'fail'; job.err = r.err || '抽帧失败'; job.at = Date.now()
+        FR_STAT.fail++
+        console.log('[frames] ✗ ' + code + ' ' + job.err)
+      }
+      setTimeout(step, 600)
+    })
+  }
+  step()
+}
+/* 选帧作封面：横版原样缩到 1280；竖版中心裁 2:3（1280×720 → 480×720） */
+function frSetCover(code, idx, role, srcName) {
+  const codeB = String(code || '')
+  const srcF = path.join(frDir(codeB), srcName || frName(idx))
+  if (!fs.existsSync(srcF)) throw new Error('这一帧还没抽出来：' + (srcName || frName(idx)))
+  const name = role === 'poster' ? 'poster.jpg' : 'fanart.jpg'
+  const out = path.join(frDir(codeB), name)
+  return new Promise((res, rej) => {
+    /* ⚠ 竖版：crop 的宽度表达式里那个逗号必须转义成 \, —— execFile 不经过 shell，
+     * 引号会被当成字面量直接丢给 ffmpeg 的滤镜解析器，反而报错（第一次就是这么炸的）。
+     * 高度直接给 ih、x/y 用默认居中，等于「以人物为中线裁 2:3」。 */
+    const vf = role === 'poster'
+      ? 'crop=min(iw\\,ih*2/3):ih'
+      : 'scale=1280:-2'
+    frFf(['-y', '-i', srcF, '-vf', vf, '-q:v', '2', out], 60000).then(err => {
+      if (err) return rej(new Error(String(err.message || err).slice(0, 110)))
+      let sz = null
+      try { sz = imgSize(out) } catch (_) {}
+      const meta = readMovieCache(codeB) || {}
+      const im = meta.images || (meta.images = {})
+      im[role] = '/cache/movies/' + frKey(codeB) + '/images/' + name
+      im[role + 'Meta'] = { w: sz ? sz.w : 0, h: sz ? sz.h : 0, bytes: (() => { try { return fs.statSync(out).size } catch (_) { return 0 } })() }
+      if (srcName) im[role + 'Src'] = 'frame-pick'
+      meta.imgFix = Date.now()
+      writeMovieCacheFile(codeB, meta)
+      try { HIST_COVER.map.delete(codeB) } catch (_) {}
+      patchDataItem(codeB)
+      const job = FR_JOBS.get(codeB)
+      if (job) { job.cover = { role, idx, url: im[role] + '?v=' + meta.imgFix } }
+      console.log('[frames] ' + codeB + ' ' + (role === 'poster' ? '竖版海报' : '横版主图') + ' ← 第 ' + idx + ' 帧')
+      res({ ok: true, role, idx, url: im[role] })
+    })
+  })
+}
+
+/* ---------- 线上数据源/订阅已整体下线（2026-12-13）：enabled 恒 false，路由已删，刮削走本地源 ----------
+/* [历史兼容保留] 下方常量/函数保留，enabled=false 使所有线上请求在源头短路 ----------
  * 上游 = JavDB 移动端 API，鉴权只有一个「应用级签名」，与账号无关：
  *   jdsignature = {unix秒}.{part2}.{md5(秒 + part1)}
  * part1 / part2 是 App 内固定常量，所以本机可以自己签名、直连；线路本身部署在国内，
@@ -866,29 +1322,12 @@ const onlineCfg = () => {
   const o = (CFG.online && typeof CFG.online === 'object') ? CFG.online : {}
   const list = (Array.isArray(o.lines) && o.lines.length ? o.lines : JDB_LINES_DEFAULT)
     .map(s => String(s || '').trim().replace(/\/+$/, '')).filter(Boolean)
-  return { enabled: o.enabled !== false, lines: list.length ? list : JDB_LINES_DEFAULT.slice(), img: String(o.img || JDB_IMG_DEFAULT).replace(/\/+$/, '') }
-}
-/* ---------- 在线播放源（详情页「在线播放」区块的可配置站点列表） ----------
- * 旧版 playLinksOf 在前端写死 4 项；现抽到服务端，设置页可增删/排序/开关，加站不用改代码+部署。
- * 每条：{ n:名称, u:URL模板(含{CODE}/{lcode}占位，act 类留空), d:说明, act:可选(missav=应用内HLS中转), on:是否显示 } */
-const PLAYLINES_DEFAULT = [
-  { n: '在线播放', act: 'missav', u: '', d: '解析 MissAV 免翻线路，应用内直接播放（视频经 NAS 中转国内 CDN）' },
-  { n: 'MissAV 搜索', u: 'https://missav.ai/ja/search/{CODE}', d: 'MissAV 站内搜索（新窗口打开）' },
-  { n: 'Jable', u: 'https://jable.tv/videos/{lcode}/', d: 'Jable 播放页（通常为有码片）' },
-  { n: 'SupJav', u: 'https://supjav.com/?s={CODE}', d: 'SupJav 聚合搜索' },
-  { n: 'Xeden', u: 'https://xeden.net/search?q={CODE}', d: 'Xeden 搜索（URL 模板可改）' },
-  { n: 'Omgjav', u: 'https://omgjav.com/search?q={CODE}', d: 'Omgjav 搜索' },
-  { n: 'MythAV', u: 'https://mythav.org/?s={CODE}', d: 'MythAV 搜索（WordPress）' },
-  { n: 'Manko', u: 'https://manko.fun/search?q={CODE}', d: 'Manko 搜索' },
-  { n: 'JavSB', u: 'https://jav.sb/en/search?q={CODE}', d: 'JavSB 搜索（反爬，浏览器可开）' },
-  { n: 'NJav', u: 'https://www.njav.com/en/search?q={CODE}', d: 'NJav 搜索' },
-  { n: 'MissAV(t41)', u: 'https://missavt41.com/ja/search/{CODE}', d: 'MissAV 镜像 t41 搜索' }
-]
-function playLinesCfg() {
-  const arr = (CFG.playlines && Array.isArray(CFG.playlines)) ? CFG.playlines : null
-  const base = (arr && arr.length) ? arr : PLAYLINES_DEFAULT
-  // 归一化：旧配置里 act=missav 且名为旧名的，统一改名为「在线播放」（无侵入，用户手动改名不受影响）
-  return base.map(x => (x && x.act === 'missav' && x.n === 'MissAV 在线') ? Object.assign({}, x, { n: '在线播放' }) : x)
+  /* token：2026-12-11 起 JavDB 把 v2/search、v2/movies 等接口改成必须带账号 JWT。
+   * 官方 APP 的登录签名已下沉到 native 库 libsecurity.so（apiSignV2 + Android 应用签名参与计算），
+   * 服务端无法自行模拟登录，只能由用户从官方 APP 抓一次包、把拿到的 JWT 贴进来。
+   * JWT 是服务端签发的只读凭证，与我们自己的 jdsignature 互不影响。 */
+  const token = String(o.token || process.env.JAVPACO_JDB_TOKEN || '').trim()
+  return { enabled: false, lines: list.length ? list : JDB_LINES_DEFAULT.slice(), img: String(o.img || JDB_IMG_DEFAULT).replace(/\/+$/, ''), token }
 }
 /* 应用级签名（与账号无关的固定常量） */
 function jdbSign() {
@@ -1255,24 +1694,48 @@ async function onlineGet(rel, { timeout = 20000, raw = false, tries = 3 } = {}) 
     const timer = setTimeout(() => ac.abort(), timeout)
     try {
       /* JavDB 国内直连线路，固定直连不走代理（用户确认不经代理） */
+      const hd = {
+        jdsignature: jdbSign(),
+        'User-Agent': 'Dart/3.5 (dart:io)',
+        'Accept-Language': 'zh-TW',
+        Accept: raw ? '*/*' : 'application/json'
+      }
+      /* 账号 JWT（用户在设置里贴进来的）。2026-12-11 起 v2/* 接口不带它一律回
+       * {"success":0,"action":"JWTVerificationError"}；带上后按账号权限返回。 */
+      if (c.token) hd.Authorization = 'Bearer ' + c.token
       const r = await fetch(base + '/api/' + String(rel).replace(/^\/+/, ''), {
         signal: ac.signal,
-        headers: {
-          jdsignature: jdbSign(),
-          'User-Agent': 'Dart/3.5 (dart:io)',
-          'Accept-Language': 'zh-TW',
-          Accept: raw ? '*/*' : 'application/json'
-        }
+        headers: hd
       })
       if (!r.ok) throw new Error('线路 ' + (base.split('//')[1] || base) + ' 返回 ' + r.status)
       if (raw) { const buf = Buffer.from(await r.arrayBuffer()); JDB_LINE_OK = base; return { buf, type: r.headers.get('content-type') || 'application/octet-stream' } }
       const j = await r.json()
-      if (j && j.success === 0) throw new Error(j.message || '线上源返回失败')
+      if (j && j.success === 0) {
+        /* 站方 2026-12-11 起把 v2/* 全部改成必须带账号 JWT。原样把「請登錄帳號」丢给前端
+         * 用户只会以为软件坏了；这里换成能照着做的指路，区分「没配 token」和「token 过期」。 */
+        if (j.action === 'JWTVerificationError') {
+          throw new Error(c.token
+            ? 'JavDB 账号登录态已失效：请重新在 App 里登录，把新的 JWT 贴到 设置 → 订阅 → 线上数据源'
+            : 'JavDB 线上接口需要账号登录（2026-12-11 起）：请在 设置 → 订阅 → 线上数据源 粘贴 App 的 JWT')
+        }
+        throw new Error(j.message || '线上源返回失败')
+      }
       JDB_LINE_OK = base
       return j
-    } catch (e) { lastErr = e; errs.push(e && e.message ? e.message : String(e)) } finally { clearTimeout(timer) }
+    } catch (e) {
+      lastErr = e
+      const msg = e && e.message ? e.message : String(e)
+      errs.push(msg)
+      /* 账号登录类错误是「三条线路共用同一后端」的必然结果，换线重试毫无意义：
+       * 直接跳出，省掉两次 20 秒白等（详情页打开速度差一半以上）。 */
+      if (/需要账号登录|登录态已失效/.test(msg)) break
+    } finally { clearTimeout(timer) }
   }
-  throw (errs.length ? new Error(errs.join('；')) : (lastErr || new Error('线上线路均不可用')))
+  if (!errs.length) throw (lastErr || new Error('线上线路均不可用'))
+  /* 同一错误在多条线路上重复出现时只报一次，别把一句话拼三遍丢给用户 */
+  const uniq = Array.from(new Set(errs))
+  const loginMsg = uniq.find(m => /需要账号登录|登录态已失效/.test(m))
+  throw new Error(loginMsg || uniq.join('；'))
 }
 /* 线上图片直取：接口返回的 cover_url 本身就是 tp.spfcas.com 的完整地址，不需要中间服务 */
 const IMG_HOST_OK = /(^|\.)(spfcas\.com|jdbstatic\.com|javdb\d*\.com|dmm\.co\.jp|dmm\.com)$/i
@@ -1354,7 +1817,7 @@ async function onlineActorFind(name, { fallback = false } = {}) {
 /* JavDB 线上作为多源刮削的一个源（id = javdb）
  * 不走 HTML，直接用移动端 API（国内直连线路）：封面 / 剧照 / 元数据 / 评分齐全。
  * 很多 HTML 站没有的老番号（尤其 FC2、无码流出）它都有，所以拿它当所有字段的兜底源。 */
-async function onlineScrapeSource(code) {
+async function onlineScrapeSource(code, opt = {}) {
   const q = String(code || '').trim()
   if (!q || !onlineCfg().enabled) return null
   let id = ''
@@ -1366,14 +1829,36 @@ async function onlineScrapeSource(code) {
    * 例如 GOJU-317-U → 退回 GOJU-317；GL-014-cd2 → 退回 GL-014。避免正确识别的后缀码直接 404。 */
   const baseM = q.match(/^([A-Z0-9]{2,10})-(\d{2,7})(-U|-CD\d+)+$/i)
   if (baseM) terms.push(baseM[1] + '-' + baseM[2])
+  /* 登录类错误单独记下来：原先这里一律 catch 成 null，上层只能笼统报「线上搜不到」，
+   * 用户根本看不出是「站方要账号」还是「这部片真没有」。只透传登录类，其它仍按搜不到处理，
+   * 免得刮削流程里那些「本来就没有」的番号也变成异常。 */
+  let loginErr = null
   for (const term of terms) {
-    const j = await onlineGet('v2/search?q=' + encodeURIComponent(term) + '&type=movie&page=1').catch(() => null)
+    let j = null
+    try {
+      j = await onlineGet('v2/search?q=' + encodeURIComponent(term) + '&type=movie&page=1')
+    } catch (e) {
+      if (/需要账号登录|登录态已失效/.test(e.message)) loginErr = e
+      continue
+    }
     const list = ((j || {}).data || {}).movies || []
     const hit = list.find(m => bare(m.number || m.code) === bare(q)) || (list.length === 1 ? list[0] : null)
     if (hit && hit.id) { id = hit.id; break }
   }
-  if (!id) return null
-  const d = await onlineGet('v2/movies/' + id).catch(() => null)
+  if (!id) {
+    /* 只有线上只读接口（详情/影评/关联清单）才把登录错误抛出去，让人看见真正原因；
+     * 刮削路径维持「搜不到就是搜不到」，否则每个没有线上收录的番号都会变成异常。 */
+    if (loginErr && opt.strictLogin) throw loginErr
+    return null
+  }
+  let d = null
+  try {
+    d = await onlineGet('v2/movies/' + id)
+  } catch (e) {
+    /* v2/movies 和 v2/search 一样要账号 JWT —— 只读接口里把原因透出去，别报成「搜不到」 */
+    if (opt.strictLogin && /需要账号登录|登录态已失效/.test(e.message)) throw e
+    d = null
+  }
   const mv = ((d || {}).data || {}).movie || {}
   if (!mv.title) return null
   return {
@@ -1763,10 +2248,20 @@ const DEFAULT_SOURCES = [
   prov('avbase',     'Avbase',        'https://www.avbase.net'),
   prov('avmoo',      'Avmoo',         'https://avmoo.website',            { search: 'https://avmoo.website/cn/search/{code}' }),
   prov('avsox',      'Avsox',         'https://avsox.click',              { search: 'https://avsox.click/cn/search/{code}' }),
+  /* 加勒比（caribbeancom）：**已从候选链摘除**（2026-12-12）。
+   * 全库 4139 部里命中数恒为 0——它是个从未接通的占位源，每次刮削白跑一个请求。
+   * 原因是该站 JSON API /dyn/phpauto/movie_details 对海外 IP 一律 403，切荷兰节点后虽能过 WAF
+   * 但已探测的 49 部 carib 式番号全部 404（这些番号根本不属于 carib）。
+   * 定义保留，日后再有可用出口时把它加回 DEFAULT_PRIORITIES 即可。 */
   prov('Carib',      'Carib',         'https://www.caribbeancom.com'),
   prov('dmm',        'Dmm',           'https://www.dmm.co.jp',            { search: 'https://www.dmm.co.jp/search/=/searchstr={code}/', cookies: 'age_check_done=1' }),
   prov('Fc2',        'Fc2',           'https://adult.contents.fc2.com',   { search: 'https://adult.contents.fc2.com/article/{code}/' }),
   prov('fc2_hub',    'Fc2_hub',       'https://javten.com'),
+  /* fc2cmadb.com —— FC2 专门数据库站（字段全：标题/发售日/时长/卖家/标签/封面）。
+   * 2026-12-16 实测匿名 200 直连可达、无 Cloudflare；而 fc2_hub(javten.com) 与 fc2ppvdb
+   * 都在 CF Managed Challenge 后（多出口 403，FlareSolverr 也解不开）。
+   * 规则见 142_Fc2CmaDB.yaml（Inertia data-page JSON + 引擎 json process）。 */
+  prov('fc2cmadb',   'Fc2CmaDB',      'https://fc2cmadb.com'),
   prov('freejavbt',  'Freejavbt',     'https://freejavbt.com'),
   prov('hbox_jp',    'Hbox_jp',       'https://hbox.jp'),
   prov('jav321',     'Jav321',        'https://www.jav321.com',           { search: 'https://www.jav321.com/search/{code}' }),
@@ -1774,10 +2269,38 @@ const DEFAULT_SOURCES = [
   prov('Javdb',      'Javdb',         'https://javdb.com',                { search: 'https://javdb.com/search?q={code}&f=all', cooldown_seconds: 10 }),
   prov('Javlibrary', 'Javlibrary',    'https://www.javlibrary.com/cn',    { search: 'https://www.javlibrary.com/cn/vl_searchbyid.php?keyword={code}', enabled: false }),
   prov('Madou',      'Madou',         'https://madou.club'),
-  prov('Madouqu',    'Madouqu',       'https://madouqu.com'),
+  /* 麻豆区（同 MDCX website_guochan 的 madouqu）：WordPress 站，搜索 ?s=番号、详情 /video/<无横杠小写番号>/。
+   * 2026-12-17 实测：匿名 200 直连可达；313 条失败国产里抽样 14 条命中 10 条（MDSJ/BLX/XSJ/91CM/MM 等）。
+   * 此前 base_url 有、search 为空、也没有规则 → scMakeCand 直接把它跳过，等于「国产源全军覆没」。
+   * 规则见 143_Madouqu.yaml（mdc-ng 规则引擎）。 */
+  prov('Madouqu',    'Madouqu',       'https://madouqu.com',              { search: 'https://madouqu.com/?s={code}' }),
   prov('Mgstage',    'Mgstage',       'https://www.mgstage.com',          { search: 'https://www.mgstage.com/product/product_detail/{code}/' }),
   prov('miss_av',    'Miss_av',       'https://missav123.com',            { search: 'https://missav.ws/search/{code}' }),
+  /* パコパコママ：日期式无码番号 032126-100（= 2026-03-21 第100部）。官方站是 Vue SPA，
+   * 服务端只返回空壳；数据走 JSON API /dyn/phpauto/movie_details/movie_id/{id}.json，
+   * 图片 URL 规律固定 /moviepages/{id}/images/l_hd.jpg（横）/ l_thum.jpg（竖）。
+   * 规则 139_PacoPacomama.yaml 用 //body/text() + regex 解析 JSON（引擎零改动）。 */
+  prov('PacoPacomama', 'PacoPacomama', 'https://www.pacopacomama.com', { search: '' }),
+  /* 天然むすめ（10musume）：日期式无码番号 042826-01（= 2026-04-28 第01部）。
+   * 与 pacopacomama 同一套 hmm CMS，数据走 JSON API /dyn/phpauto/movie_details/movie_id/{id}.json，
+   * 图片 /moviepages/{id}/images/str.jpg（960×540 横）/ list1.jpg（225×300 竖）。
+   * 规则 140_TenMusume.yaml 用 //body/text() + regex 解析 JSON（引擎零改动）。 */
+  prov('TenMusume', 'TenMusume', 'https://www.10musume.com', { search: '' }),
+  /* 一本道（1pondo）：日期式无码番号 032416-001（= 2016-03-24 第001部）。
+   * 与 pacopacomama / 10musume 同一套 hmm CMS，JSON API 同构：
+   *   /dyn/phpauto/movie_details/movie_id/{serial_name}_{serial_number}.json
+   * 图片 ThumbHigh = /moviepages/{id}/images/str.jpg（960×540 横）/ MovieThumb = thum_b.jpg（竖）。
+   * 注意 caribbeancom.com 的同款 API 对海外 IP 一律 403，本 provider 覆盖不到 Caribbean。
+   * 规则 141_OnePondo.yaml 用 //body/text() + regex 解析 JSON（引擎零改动）。 */
+  prov('OnePondo', 'OnePondo', 'https://www.1pondo.tv', { search: '' }),
+  /* 7mmtv（Mmtv）聚合站：改版后仍走通用解析 */
   prov('Mmtv',       'Mmtv',          'https://7mmtv.sx/zh'),
+  /* Hey動画官方站（www.heydouga.com）：按配信元 provider 编号分作品，
+   *   本生素人TV（HONNAMATV）→ provider 4083，作品页 /moviepages/4083/{三位序号}/index.html
+   *   （HONNAMATV-501 → 4083/501；HONNAMATV-7 → 4083/007）。
+   * 2026-12-17 实测匿名 200 直连可达；封面 og:image 为横版 webp（现有下载链会转 jpeg）、
+   * 另有 30 张 /image_gallery/4083/{N}/{k}.jpg 剧照。规则见 145_heydouga.yaml。 */
+  prov('heydouga',   'Heydouga',      'https://www.heydouga.com', { disable_hash_match: true }),
   prov('ThePornDB',  'ThePornDB',     'https://api.theporndb.net'),
   prov('xiao_huang_shu', 'Xiao_huang_shu', 'https://xchina.co')
 ]
@@ -1803,25 +2326,43 @@ const MDC_BY_FIELDS = [
   { key: 'Tags',        name: '标签 (Tags)' },
   { key: 'UserRating',  name: '用户评分 (UserRating)' }
 ]
+/* 2026-12-16「集 MDC-NG / MDCX 之长」：优先级链与字段分工照两家 GUI 版的成熟配置重建。
+ * 原则：只排我们有 mdcng 规则的源（规则清单见 mdcng.js），把覆盖面最广的源放前面；
+ * 字段级 by_fields 抄 MDCX 的 title_website / outline_website / poster_website 等专人分工，
+ * 让每个字段优先问最擅长它的站，而不是所有字段都走同一条全局链。 */
 const DEFAULT_PRIORITIES = {
-  jav_censored:  ['dmm', 'Mgstage', 'Javlibrary', 'avbase', 'hbox_jp', 'Javdb', 'Javbus', 'jav321', 'avmoo', 'Mmtv', 'airav_io', 'freejavbt', 'miss_av'],
-  jav_uncensored: ['Carib', 'avbase', 'Javbus', 'Javdb', 'avsox', 'Mmtv', 'airav_io', 'freejavbt', 'miss_av'],
-  jav_amateur:   ['Mgstage', 'Carib', 'Javlibrary', 'avsox', 'avmoo', 'Javbus', 'Javdb', 'jav321', 'Mmtv', 'airav_io', 'freejavbt', 'miss_av'],
-  jav_fc2:       ['Fc2', 'fc2_hub', 'Javdb', 'avsox', 'Mmtv', 'airav_io', 'freejavbt', 'miss_av'],
+  /* 有码：DMM/MG 官方源打头（标题/封面最准），再补聚合站 */
+  jav_censored:  ['dmm', 'Mgstage', 'Javbus', 'Javdb', 'jav321', 'avmoo', 'avbase', 'hbox_jp', 'airav_io', 'freejavbt', 'miss_av', 'Mmtv'],
+  /* 无码：MDCX website_wuma 口径——聚合站优先（HEYZO/FC2 类官方站多不通），日期厂放后面按番号形态命中 */
+  jav_uncensored: ['heydouga', 'Javbus', 'Javdb', 'avsox', 'avmoo', 'jav321', 'airav_io', 'freejavbt', 'miss_av', 'Mmtv', 'PacoPacomama', 'TenMusume', 'OnePondo', 'avbase'],
+  /* 素人：MDCX website_suren = mgstage,avsex,jav321,freejavbt,7mmtv,javbus,javdb */
+  jav_amateur:   ['Mgstage', 'jav321', 'freejavbt', 'Javbus', 'Javdb', 'avsox', 'avmoo', 'Mmtv', 'PacoPacomama', 'TenMusume', 'OnePondo', 'airav_io', 'miss_av'],
+  /* FC2：MDCX website_fc2 = fc2,fc2club,fc2hub,freejavbt,7mmtv,javdb,avsox,airav
+   * 2026-12-16：fc2_hub(javten.com) 恒被 Cloudflare Managed Challenge 拦（多出口 403、
+   * FlareSolverr 也解不开），已从默认链摘除（provider 定义保留）；改用同类型 FC2 专门库
+   * fc2cmadb（无 CF、匿名 200 直连可达，字段齐全）。 */
+  jav_fc2:       ['Fc2', 'fc2cmadb', 'Javdb', 'freejavbt', 'avsox', 'Mmtv', 'airav_io', 'miss_av'],
   cn:            ['Madouqu', 'Madou', 'xiao_huang_shu', 'Mmtv'],
   ea:            ['ThePornDB'],
+  /* MDCX 字段专人分工：标题/简介找中文聚合站，封面找官方源，演员/标签找 Javbus 系 */
   by_fields: {
-    Title: ['airav_io'], OriginalTitle: ['dmm', 'Mgstage'], Outline: ['airav_io'],
-    Cover: ['dmm', 'Mgstage'], Poster: ['dmm', 'Mgstage', 'hbox_jp'],
-    ExtraFanart: ['Javbus', 'avbase', 'freejavbt'], Tags: ['Javbus', 'avbase', 'freejavbt'],
-    UserRating: ['dmm', 'jav321']
+    Title: ['airav_io', 'dmm', 'Mgstage', 'Javbus', 'jav321'],
+    OriginalTitle: ['dmm', 'Mgstage', 'Javbus'],
+    Outline: ['airav_io', 'dmm', 'jav321'],
+    Cover: ['dmm', 'Mgstage', 'Javbus'],
+    Poster: ['dmm', 'Mgstage', 'hbox_jp', 'Javbus'],
+    ExtraFanart: ['Javbus', 'freejavbt'],
+    Tags: ['Javbus', 'freejavbt'],
+    UserRating: ['dmm', 'jav321', 'Javdb']
   },
   ignore_fields: {}
 }
-/* 在某些网络（如 NAS 出口）下恒定 403、纯浪费时间的源。默认禁用这 3 个；
- * 想在其他网络恢复它们，设环境变量 JAVPACO_DISABLE_SOURCES 为空字符串即可覆盖。 */
+/* 2026-12-16：MDC-NG 与 MDCX 两家都默认启用 avbase / airav_io / miss_av，
+ * 这三个是覆盖面很广的聚合源（尤其无码 / 冷门番号）。此前因早期 NAS 出口 403 被默认禁用，
+ * 导致每个无码番号实际只剩 4 个候选。现恢复默认启用，与两家对齐；
+ * 若某网络下确恒定 403，仍可用环境变量 JAVPACO_DISABLE_SOURCES 覆盖。 */
 const DISABLED_SOURCES = new Set((process.env.JAVPACO_DISABLE_SOURCES !== undefined
-  ? process.env.JAVPACO_DISABLE_SOURCES : 'avbase,airav_io,miss_av').split(',').map(s => s.trim()).filter(Boolean))
+  ? process.env.JAVPACO_DISABLE_SOURCES : '').split(',').map(s => s.trim()).filter(Boolean))
 const DEFAULT_KEYWORDS = { jav_censored: [], jav_uncensored: [], jav_amateur: [], cn: [], ea: [] }
 function cleanPriorities(p) {
   const ids = v => (Array.isArray(v) ? v.map(x => String(x || '').trim()).filter(Boolean) : [])
@@ -1869,6 +2410,26 @@ function getSourcesData() {
     priorities: cleanPriorities(CFG.priorities || DEFAULT_PRIORITIES),
     keywords: { code: cleanKeywords((CFG.keywords || {}).code), path: cleanKeywords((CFG.keywords || {}).path) }
   }
+}
+
+/* ---------- 站点失败重试（MDC-NG /providers 的「重试设置（全局）」） ----------
+ * 语义照 MDC-NG：每个 provider 有自己的 retry_times，retry_times_override=true 时才用自己的值，
+ * 否则用全局默认值。这里只包住「单个候选源抓取抛错」这一层（网络错、超时、被拦），
+ * 不重试「页面里没有这个番号」——那种重试只会多撞几次反爬。
+ * 默认 0 = 完全不额外重试（= 改造前的行为，避免升级后突然把请求量翻倍）。 */
+function scrapeRetryN() {
+  const n = Number(CFG.scrapeRetry)
+  return Number.isFinite(n) ? Math.max(0, Math.min(5, Math.round(n))) : 0
+}
+function srcRetryN(id) {
+  try {
+    const s = getSourcesData().sources.find(x => x.id === id)
+    if (s && s.retry_times_override) {
+      const n = Number(s.retry_times)
+      if (Number.isFinite(n)) return Math.max(0, Math.min(5, Math.round(n)))
+    }
+  } catch (_) {}
+  return scrapeRetryN()
 }
 
 if (!fs.existsSync(MEDIA_ROOT)) {
@@ -1950,7 +2511,7 @@ const baseOf = n => path.basename(n, path.extname(n))
  *     播放时按 relVideo 反查 V115_MAP 拿 pick（重启后由扫描结果重建，见 rebuildV115Map）；
  *  4) 播放**不直连**：`/media/115:/…` 在路由层拦下来，服务端带 Cookie 取 302 真链后
  *     代理转发 Range 流。这样 <video> 不必满足 115 CDN 的 UA / Referer 校验，
- *     拖动进度条也正常（与 mvStreamUpstream 同一套思路）。
+ *     拖动进度条也正常（与上游流式转发同一套思路）。
  *
  * ⚠ 走的是 115 网页版非公开接口（与 AList / 115drive-webdav 同源），**不是**官方开放平台。
  *   Cookie 失效要在设置页重贴；接口若改版，日志里会打印原始响应（[115] 前缀）便于定位。
@@ -2088,14 +2649,17 @@ function v115Decode(b64, key) {
  *   A) HTTP 302 → https://dl.115cdn.net/files/dl302?t=…&f=pro → 再取一次，body 是 { state:true, data:"…" }
  *   B) HTTP 200 + { state:true, data:"…" }  → 直接就是密文
  * 密文都用**本次请求我们自己生成的 key** 解开（115 用请求方的 key 加密响应，不是 URL 里那个 t）。 */
-async function v115DownURLByApi(pick, n, prio) {
+/* ua 省略 = 用 V115_UA（115Browser）。传别的 UA 是为了验证「直链是否与取链时的 UA 绑定」
+ * —— 91 就是用**浏览器自己的 UA** 去取链的（drives/p115 → DownloadWithUA(ua)）。 */
+async function v115DownURLByApi(pick, n, prio, ua) {
   const key = crypto.randomBytes(16)
   const data = v115Encode(Buffer.from(JSON.stringify({ pickcode: pick }), 'utf8'), key)
   const url = V115_PRO + '/app/chrome/downurl?t=' + Math.floor(Date.now() / 1000)
   const rs = await v115FetchRaw(url, {
-    method: 'POST', timeout: 20000, prio: prio,
+    method: 'POST', timeout: 8000, prio: prio,
     body: new URLSearchParams({ data }).toString(),
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json' }
+    headers: Object.assign({ 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json' },
+      ua ? { 'User-Agent': ua } : {})
   }, n)
 
   /* 从一段响应里抠出加密 data（同时兼容「直接给 url」的老形态） */
@@ -2124,7 +2688,7 @@ async function v115DownURLByApi(pick, n, prio) {
   if ([301, 302, 303, 307, 308].includes(rs.status) && loc) {
     try { if (rs.body) rs.body.cancel().catch(() => {}) } catch (_) {}
     const next = new URL(loc, url).href
-    const r2 = await v115FetchRaw(next, { timeout: 20000, prio: prio, headers: { 'Accept': '*/*' } }, n)
+    const r2 = await v115FetchRaw(next, { timeout: 8000, prio: prio, headers: { 'Accept': '*/*' } }, n)
     payload = await pickPayload(r2, 'dl302')
   } else {
     payload = await pickPayload(rs, 'downurl')
@@ -2194,6 +2758,108 @@ const v115Cookie = n => String(v115Cfg(n).cookie || '').trim()
 const v115Ready = n => !!v115Cookie(n)
 function v115Roots(n) { return v115Cfg(n).roots.filter(r => r && r.cid != null && r.cid !== '') }
 
+/* ---- 已移出媒体库的番号：别再以「在线资料」虚拟卡片冒出来（2026-12-11）----
+ * 背景：/data.json 会把「刮削过、但库里没有这个文件」的番号补成 virtual 卡片（离线数据）。
+ * 用户把某个网盘目录移出媒体库后，实体条目删掉了，离线记录还在 → 卡片以「在线」的样子留着，
+ * 看着就是「媒体源里都删了，它怎么还在」。这里记一份跳过表：这些番号不再补虚拟卡片；
+ * 一旦番号重新出现在实体库里（重新收录目录 / 放进本地目录），立刻从表里移除 ——
+ * 正好兑现删除确认框承诺的「重新添加即可恢复」。 */
+function virtualSkipSet() {
+  if (!Array.isArray(CFG.virtualSkip)) CFG.virtualSkip = []
+  return new Set(CFG.virtualSkip.map(c => bare(c)))
+}
+function virtualSkipAdd(codes) {
+  const cur = virtualSkipSet()
+  let n = 0
+  for (const c of codes || []) { const k = bare(c); if (k && !cur.has(k)) { cur.add(k); n++ } }
+  if (n) { CFG.virtualSkip = Array.from(cur); try { writeCfg() } catch (_) {}; try { if (typeof virtCacheDrop === 'function') virtCacheDrop() } catch (_) {} }
+  return n
+}
+/* 实体库里已有的番号一律从跳过表里清掉（重新收录 / 重新扫描后自动恢复显示）。
+ * ⚠ 只认「有文件」的条目（relVideo 非空）：缓存里那份纯元数据（cachedOnly / virtual）不算数，
+ *   否则每次启动同步都会把刚加进跳过表的番号又捞回来 —— 卡片照样凭空出现。 */
+function virtualSkipSync(items) {
+  if (!Array.isArray(CFG.virtualSkip) || !CFG.virtualSkip.length) return 0
+  const have = new Set((items || []).filter(it => it && it.relVideo).map(it => bare(it.code)).filter(Boolean))
+  const before = CFG.virtualSkip.length
+  CFG.virtualSkip = CFG.virtualSkip.filter(c => !have.has(bare(c)))
+  const n = before - CFG.virtualSkip.length
+  if (n) { try { writeCfg() } catch (_) {}; try { if (typeof virtCacheDrop === 'function') virtCacheDrop() } catch (_) {} }
+  return n
+}
+
+/* 把跳过表里的番号从「内存里那份纯元数据条目」上摘掉（2026-12-11）。
+ * 为什么需要：启动恢复会把缓存里的元数据并进 DATA（cachedOnly，relVideo 为空），
+ * 这些条目已经进内存了 —— 只改 CFG.virtualSkip 不动 DATA，卡片照样挂着
+ * （线上实测：写完跳过表 /data.json 里还是一条不少）。 */
+function dropSkippedVirtualFromData() {
+  if (!DATA || !Array.isArray(DATA.items)) return 0
+  const skip = virtualSkipSet()
+  if (!skip.size) return 0
+  const before = DATA.items.length
+  DATA.items = DATA.items.filter(it => {
+    if (!it || it.relVideo) return true            // 有文件的条目一律保留
+    return !skip.has(bare(it.code))                 // 纯资料条目：按跳过表摘掉
+  })
+  const n = before - DATA.items.length
+  if (n) { try { DATA_REV++ } catch (_) {} }
+  return n
+}
+
+/* 这条网盘条目现在还落在「已收录目录」里吗？（2026-12-11）
+ * 场景：用户在媒体源里把 /AV/破解测试 移出媒体库，重扫自然走不到它 —— 但扫描收尾那段
+ * 「保留旧网盘条目」是无条件保留的（为的是 Cookie 失效/风控时别清空影片库），
+ * 于是被移除目录下的片子永远赖在库里（SNOS-338 就是这么留下的）。
+ * 判据：115 按账号取 roots、webdav/光鸭按来源实例取 roots，按段比路径前缀。 */
+function relUnderConfiguredRoots(rel) {
+  const normP = s => String(s || '').replace(/^\/+|\/+$/g, '')
+  const under = (roots, p) => {
+    const pp = String(p || '').replace(/^\/+/, '')
+    return roots.some(r => {
+      const q = normP(r && r.path)
+      if (!q) return true                 // 收录的是网盘根目录：包住一切
+      return pp === q || pp.indexOf(q + '/') === 0
+    })
+  }
+  const v = v115RelParse(rel)
+  if (v) {
+    const roots = v115Roots(v.n)
+    return roots.length ? under(roots, v.p) : false
+  }
+  const d = davSplitRel(rel)
+  if (d) {
+    const roots = davRoots(d.kind, d.n)
+    return roots.length ? under(roots, d.p) : false
+  }
+  return false
+}
+/* 立刻摘掉「已不在任何收录目录下」的网盘条目（删目录后不用等整轮重扫就有反馈）。
+ * 只动 115/webdav/光鸭 的 relVideo；本地磁盘条目一律不碰（那是扫描的活）。 */
+function pruneItemsOutsideRoots() {
+  if (!DATA || !Array.isArray(DATA.items)) return 0
+  const before = DATA.items.length
+  const gone = []
+  DATA.items = DATA.items.filter(it => {
+    const rv = it && it.relVideo
+    if (!rv) return true
+    if (!(v115Rel(rv) || davRel(rv))) return true
+    if (relUnderConfiguredRoots(rv)) return true
+    if (it.code) gone.push(it.code)
+    return false
+  })
+  const n = before - DATA.items.length
+  if (n > 0) {
+    /* 这些番号的实体文件已经不在库里了：离线数据留下的「在线资料」卡片也一并按掉，
+       否则删了目录，库里还会剩一张没有视频的卡片。 */
+    try { virtualSkipAdd(gone) } catch (_) {}
+    try { DATA_REV++ } catch (_) {}
+    try { saveScanResult() } catch (_) {}
+  }
+  try { virtualSkipSync(DATA.items) } catch (_) {}
+  try { dropSkippedVirtualFromData() } catch (_) {}
+  return n
+}
+
 /* 遍历用的根列表（风控优化 2026-10-13）：去掉「被另一个已收录根包含」的根。
  * 场景：用户先收了 /AV，又收了 /AV/破解测试 —— 遍历时前者已经把后者整棵走完，
  *   再走一遍 = 同一批目录重复请求（本机实测一个根 27 个子目录 = 27 次 webapi 请求，翻倍很致命）。
@@ -2210,6 +2876,40 @@ function v115WalkRoots(all) {
       const q = norm(o)
       if (q === p) return all.indexOf(o) < ri     // 同一路径（重复添加）：只保留先加的那个
       if (!q) return true                         // 另一个是「根目录」→ 包含一切
+      return p.startsWith(q + '/')
+    })
+  })
+}
+
+/* 本地媒体库 / WebDAV / 光鸭 遍历用的根列表：与 v115WalkRoots 同口径，去掉「被另一个已收录根包含」的根。
+ * 场景：用户同时加了 /media/AV 和 /media/AV/无码破解（或 WebDAV 的 /AV 与 /AV/测试）——
+ *   父根已经把子根整棵遍历过，再走一遍只是重复 readdir / PROPFIND / stat（网盘场景是实打实的请求翻倍）。
+ * 只用于遍历；UI 与媒体源管理展示仍按原始配置（LIBS / davRoots），用户加了什么就列什么。
+ * ⚠ 本地按 path.resolve 后的绝对路径按段比较；大小写敏感（NAS Linux 口径）。
+ * ⚠ davWalkRoots 只在「同一来源 + 同一账号」的 roots 内比较：不同账号/不同来源不互相包含。 */
+function localWalkLibs(libs) {
+  const all = (libs || []).map(s => path.resolve(String(s)))
+  const under = (c, p) => {
+    if (c === p) return true
+    const pre = p.endsWith(path.sep) ? p : p + path.sep
+    return c.startsWith(pre)
+  }
+  return all.filter((p, i) => !all.some((q, j) => {
+    if (i === j) return false
+    if (p === q) return j < i                    // 同一路径（重复添加）：只保留先加的那个
+    return under(p, q)
+  }))
+}
+function davWalkRoots(kind, n, all) {
+  all = all || davRoots(kind, n)
+  const norm = r => String((r && r.path) || '').replace(/^\/+|\/+$/g, '')
+  return all.filter((r, ri) => {
+    const p = norm(r)
+    return !all.some((o, oi) => {
+      if (oi === ri) return false
+      const q = norm(o)
+      if (q === p) return oi < ri               // 同一路径：只保留先加的那个
+      if (!q) return true                       // 另一个是根目录 → 包含一切
       return p.startsWith(q + '/')
     })
   })
@@ -2275,6 +2975,164 @@ function v115ErrText(msg) {
  *   · **离线推送那条通道以前完全没节流**（pan115Request 是独立的 https 请求，没走这里），
  *     批量推 20 部磁力 = 瞬间 40 个请求，是最典型的「自己灌爆自己」。现在两条通道共用本闸门。
  * 所有数值都只是**下限**：宁可慢，也不喂拦截。见 v115ThrottleState() 可观测。 */
+/* ================= 115 扫码登录（仿「115 不大助手」扫码获取 Cookie） =================
+ * 流程按公开的 115 网页登录协议实现，和不大助手「设置 - 工具 - 扫码获取 Cookie」一致：
+ *   1. GET  https://qrcodeapi.115.com/api/1.0/web/1.0/token/           → uid / time / sign / qrcode
+ *   2. 二维码图片 GET https://qrcodeapi.115.com/api/1.0/mac/1.0/qrcode?uid=<uid>（PNG，转 data URL 给前端）
+ *   3. 轮询 GET https://qrcodeapi.115.com/get/status/?uid=&time=&sign= （1.1 长轮询，约 30 秒才回）
+ *        data.status：0 等待 / 1 已扫描待确认 / 2 已确认 / -1 已过期 / -2 已取消；data 为空 = 暂无变化
+ *   4. 已确认 → POST https://passportapi.115.com/app/1.0/<app>/1.0/login/qrcode/  (app, account=uid)
+ *        响应体 data.cookie（字符串或键值对象）或 Set-Cookie 里拿 UID/CID/SEID/KID
+ * app = 这次要登录/绑定的客户端（不大助手的「选择登录设备」）：选哪个就等于在那个客户端登一次，
+ * 同一个客户端原先登着的会被挤下线 —— 所以默认给网页版（本程序一直用的就是网页版 Cookie），
+ * 用户也可改选支付宝/微信小程序、TV、115 管理 等不常用端。
+ * 会话只放内存（V115_QR），10 分钟自动清；Cookie 拿到后由前端走既有 /api/115/config 保存并验活。 */
+const V115_QR_APPS = {
+  web: '网页版',
+  alipaymini: '115生活·支付宝小程序',
+  wechatmini: '115生活·微信小程序',
+  android: '115·Android 手机客户端',
+  ios: '115·iOS 客户端',
+  qandroid: '115 管理·Android',
+  tv: '115 网盘·Android TV',
+  windows: '115·Windows 客户端',
+  mac: '115·macOS 客户端',
+  linux: '115·Linux 客户端'
+}
+const V115_QR = new Map()          // sid → { state, cookie, err, msg, app, uid, ... }
+let V115_QR_SEQ = 0
+
+function v115QrReq(url, { method = 'GET', form = null, timeout = 45000, ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36' } = {}) {
+  return new Promise((resolve, reject) => {
+    let u
+    try { u = new URL(url) } catch (_) { return reject(new Error('URL 无效')) }
+    const payload = form ? Object.entries(form).map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&') : null
+    const req = https.request({
+      hostname: u.hostname, port: 443, path: u.pathname + u.search, method,
+      headers: Object.assign({ 'User-Agent': ua, 'Accept': 'application/json, text/plain, */*', 'Referer': 'https://115.com/' },
+        payload ? { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'Content-Length': Buffer.byteLength(payload) } : {})
+    }, rsp => {
+      const chunks = []
+      rsp.on('data', d => chunks.push(d))
+      rsp.on('end', () => {
+        const buf = Buffer.concat(chunks)
+        const text = buf.toString('utf8')
+        let j = null
+        try { j = JSON.parse(text) } catch (_) {}
+        resolve({ status: rsp.statusCode, headers: rsp.headers, cookies: rsp.headers['set-cookie'] || [], text, buf, json: j })
+      })
+    })
+    req.setTimeout(timeout, () => req.destroy(new Error('115 接口超时')))
+    req.on('error', reject)
+    if (payload) req.write(payload)
+    req.end()
+  })
+}
+/* 把登录响应里的 Cookie 归一成「UID=…; CID=…; SEID=…; KID=…」（与不大助手一样，其余键丢弃；
+ * UID/CID/SEID 缺一个都算失败，把缺的键名带回去方便排查）。 */
+function v115QrCookieParse(raw, setCookies) {
+  const kv = {}
+  const put = (k, v) => { k = String(k || '').trim().toUpperCase(); v = String(v == null ? '' : v).trim(); if (k && v) kv[k] = v }
+  const eat = obj => {
+    if (!obj) return
+    if (Array.isArray(obj)) { for (const x of obj) eat(x); return }
+    if (typeof obj === 'string') {
+      for (const part of obj.split(/;\s*/)) { const i = part.indexOf('='); if (i > 0) put(part.slice(0, i), part.slice(i + 1)) }
+      return
+    }
+    if (typeof obj === 'object') { for (const k of Object.keys(obj)) put(k, obj[k]) }
+  }
+  eat(raw)
+  for (const sc of (setCookies || [])) {
+    const head = String(sc).split(';')[0]
+    const i = head.indexOf('=')
+    if (i > 0) put(head.slice(0, i), head.slice(i + 1))
+  }
+  const miss = ['UID', 'CID', 'SEID'].filter(k => !kv[k])
+  if (miss.length) return { cookie: '', missing: miss, uid: kv.UID || '' }
+  const order = ['UID', 'CID', 'SEID', 'KID']
+  return { cookie: order.filter(k => kv[k]).map(k => k + '=' + kv[k]).join('; '), missing: [], uid: kv.UID }
+}
+function v115QrClean() {
+  const cut = Date.now() - 10 * 60 * 1000
+  for (const [k, s] of V115_QR) if (!s || s.at < cut) V115_QR.delete(k)
+}
+async function v115QrPoll(sess) {
+  const deadline = Date.now() + 5 * 60 * 1000
+  while (sess.state === 'waiting' || sess.state === 'scanned') {
+    if (Date.now() > deadline) { sess.state = 'expired'; sess.msg = '二维码已过期，请重新生成'; return }
+    let r
+    try {
+      const q = 'uid=' + encodeURIComponent(sess.uid) + '&time=' + encodeURIComponent(sess.time) + '&sign=' + encodeURIComponent(sess.sign)
+      r = await v115QrReq('https://qrcodeapi.115.com/get/status/?' + q, { timeout: 45000 })
+    } catch (e) {
+      if (sess.state === 'waiting' || sess.state === 'scanned') { await new Promise(res => setTimeout(res, 1800)); continue }
+      return
+    }
+    const j = r.json || {}
+    const d = j.data || {}
+    const hasSt = (d.status !== undefined && d.status !== null && d.status !== '')
+    const st = hasSt ? Number(d.status) : null
+    if (st === 1) { sess.state = 'scanned'; sess.msg = '已扫描，请在 115 客户端上点「确认登录」'; continue }
+    if (st === 2) {
+      sess.state = 'confirming'
+      sess.msg = '已确认，正在换取登录凭证…'
+      try {
+        const lr = await v115QrReq('https://passportapi.115.com/app/1.0/' + encodeURIComponent(sess.app) + '/1.0/login/qrcode/', {
+          method: 'POST', form: { app: sess.app, account: sess.uid }, timeout: 20000
+        })
+        const lj = lr.json || {}
+        let pc = v115QrCookieParse((lj.data && lj.data.cookie) || lj.cookie || '', lr.cookies)
+        if (!pc.cookie) {
+          const d2 = lj.data || {}
+          const flat = {}
+          for (const k of Object.keys(d2)) if (/^(uid|cid|seid|kid)$/i.test(k)) flat[k] = d2[k]
+          const pc2 = v115QrCookieParse(flat, lr.cookies)
+          if (pc2.cookie) pc = pc2
+        }
+        if (!pc.cookie) {
+          sess.state = 'error'
+          sess.err = '登录接口没有返回完整 Cookie（缺 ' + ((pc.missing || []).join('/') || 'UID/CID/SEID') + '）' +
+            (lj.message || lj.error ? '：' + (lj.message || lj.error) : '')
+          return
+        }
+        sess.cookie = pc.cookie
+        sess.uidLogin = pc.uid
+        sess.state = 'done'
+        sess.msg = '扫码登录成功'
+        return
+      } catch (e) {
+        sess.state = 'error'
+        sess.err = '换取 Cookie 失败：' + ((e && e.message) || e)
+        return
+      }
+    }
+    if (st === -1) { sess.state = 'expired'; sess.msg = '二维码已过期，请重新生成'; return }
+    if (st === -2) { sess.state = 'canceled'; sess.msg = '已取消登录，请重新生成二维码'; return }
+    /* st 为空（data:{}）或其他值 = 还没变化，继续长轮询 */
+    if (st !== null && st !== 0) sess.msg = '等待扫码确认…'
+  }
+}
+async function v115QrCreate(app) {
+  v115QrClean()
+  const appKey = String(app || 'web').trim()
+  if (!V115_QR_APPS[appKey]) return { ok: false, error: '不支持的登录平台：' + appKey }
+  const r = await v115QrReq('https://qrcodeapi.115.com/api/1.0/web/1.0/token/', { timeout: 15000 })
+  const j = r.json || {}
+  const d = j.data || {}
+  if (!d.uid || !d.time || !d.sign) return { ok: false, error: (j.message || '获取二维码失败') + '（HTTP ' + r.status + '）' }
+  let img = ''
+  try {
+    const ir = await v115QrReq('https://qrcodeapi.115.com/api/1.0/mac/1.0/qrcode?uid=' + encodeURIComponent(d.uid), { timeout: 15000 })
+    if (ir.buf && ir.buf.length && /image/i.test(String(ir.headers['content-type'] || ''))) img = 'data:image/png;base64,' + ir.buf.toString('base64')
+  } catch (_) {}
+  const sid = 'q' + (++V115_QR_SEQ) + '_' + Date.now().toString(36)
+  const sess = { sid, app: appKey, appName: V115_QR_APPS[appKey], uid: d.uid, time: d.time, sign: d.sign, state: 'waiting', msg: '请用 115 客户端扫描二维码', err: '', cookie: '', img, link: d.qrcode || '', at: Date.now() }
+  V115_QR.set(sid, sess)
+  v115QrPoll(sess).catch(() => {})
+  return { ok: true, sid, app: appKey, appName: sess.appName, img, link: sess.link, state: sess.state, msg: sess.msg }
+}
+
 const V115_PACE = { fast: 420, normal: 780, safe: 1500, turtle: 3000 }
 function v115GapBase() {
   try { return V115_PACE[String((CFG && CFG.v115Pace) || 'safe')] || V115_PACE.safe } catch (_) { return V115_PACE.safe }
@@ -2569,6 +3427,12 @@ function v115UserCached(n) {
   const d = u && u.data
   return (d && u.t && Date.now() - u.t < 600000) ? d : null
 }
+/* 过期也先拿旧数据（stale-while-revalidate）：10 分钟缓存一到期，接口不再突然返回空账号/空容量
+ * 让 UI 显示「容量信息加载中…」；旧值照常返回，后台 v115UserInfo 静默刷新（前端/卡片永远即时可见）。 */
+function v115UserStale(n) {
+  const u = V115_USERS[Math.max(1, parseInt(n, 10) || 1)]
+  return (u && u.data) || null
+}
 async function v115UserInfo(force, n) {
   n = Math.max(1, parseInt(n, 10) || 1)
   if (!force) { const c = v115UserCached(n); if (c) return c }
@@ -2791,7 +3655,7 @@ function saveV115Tree() {
  * { vpath:'115:/…', pick, size, mtime, name }
  * ⚠ 失败处理见函数末尾 —— 以前把「列目录失败」静默吞成空数组，调用方分不清「目录真的是空的」
  *   和「网盘根本没读到」（2026-10-13 用户报的「匹配文件找不到」就是这个坑）。 */
-async function v115Walk(root, onDir, force) {
+async function v115Walk(root, onDir, force, onFile) {
   const n = Math.max(1, parseInt(root && root.acct, 10) || 1)   // 账号号随 root 走（root.acct 由扫描/收录路由填好）
   const pref = v115Pref(n)
   const files = []
@@ -2799,6 +3663,7 @@ async function v115Walk(root, onDir, force) {
   const t0 = Date.now()
   let dirs = 0
   let err0 = null
+  let truncated = false   // 撞了目录/文件上限 → 本轮树不完整，不能据此判定「旧条目已从网盘删除」
   let failSeq = 0          // 连续列目录失败次数（2026-10-15：见下方「早停」）
   /* ★ 目录树剪枝（2026-10-17）：见上方 V115_TREE 注释块。
    * tp 没变的子树直接用上次的列目录结果展开 —— 一个请求都不发。
@@ -2816,7 +3681,7 @@ async function v115Walk(root, onDir, force) {
   let hitDirs = 0, liveDirs = 0
   const rec = async (cid, rel, depth, tpHint) => {
     V115_PID_PATH.set(n + '|' + String(cid || '0'), rel || '')   // 顺手建「cid → 网盘路径」映射（0 成本；按番号搜索解析路径要用，见 v115PathOf）
-    if (files.length >= V115_MAX_FILES || dirs >= V115_MAX_DIRS) return
+    if (files.length >= V115_MAX_FILES || dirs >= V115_MAX_DIRS) { truncated = true; return }
     /* 扫描中途取消 → 每个子目录问一次，立刻收手（口径见 scWalkStopped 注释） */
     if (scWalkStopped()) return files
     const tk = n + '|' + String(cid || '0')
@@ -2853,15 +3718,19 @@ async function v115Walk(root, onDir, force) {
       if (f.isDir) {
         if (depth < 12) { dirs++; if (onDir) onDir(p); await rec(f.id, p, depth + 1, f.mtime || 0) }
       } else if (VIDEO_EXT.includes(extOf(f.name))) {
-        files.push({ vpath: pref + p, pick: f.pick, size: f.size, mtime: f.mtime, name: f.name })
+        const _vp = pref + p
+        files.push({ vpath: _vp, pick: f.pick, size: f.size, mtime: f.mtime, name: f.name })
+        /* 边扫描边刮削（2026-12-17）：文件一被发现就通知扫描层（见 scanAsync 的 liveScrape） */
+        if (onFile) { try { onFile(_vp) } catch (_) {} }
         /* 实时上报（2026-10-17）：以前 115 这条路只在整棵树走完才一次性回填 videos，
          * 30 部的库要等 40 秒才看到第一个数字，进度面板上「已找到 0 个视频」看着像卡死。
          * 本地/WebDAV 是逐个回调累加的，这里补上同样口径。 */
-        if (SCAN.running) { SCAN.found++; SCAN.videos = SCAN.found }
+        if (SCAN.running) { SCAN.found++; SCAN.videos = SCAN.found; scSrcGet('pan115' + (n > 1 ? '@' + n : '')).found++ }
       }
     }
   }
   try { await rec(String(root.cid || '0'), base, 0, 0) } catch (e) { if (!err0) err0 = e }   // 早停时 rec 会抛，统一在这里收
+  if (truncated) files.truncated = true
   /* 统计只记扫描期（matchCode / 预热这些非扫描调用不该污染进度面板） */
   if (SCAN.running) { SCAN.treeHit += hitDirs; SCAN.treeLive += liveDirs; SCAN.v115Req += Math.max(0, V115_REQ_TOTAL - req0) }
   console.log('[115' + (n > 1 ? '@' + n : '') + '] 遍历「' + (root.name || root.path || root.cid) + '」：' + files.length + ' 个视频 / ' + dirs + ' 个目录，用时 ' + (Date.now() - t0) + 'ms' +
@@ -3135,9 +4004,11 @@ async function v115DownURL(pick, n, prio) {
  * ⚠ 超时只能兜「迟迟拿不到响应头」这一段：响应体是动辄几 GB 的视频，
  *   把 AbortSignal.timeout 一路带进传输期会把正常播放掐断（fetch 的 signal 覆盖整个 body 传输）。
  *   所以拿到响应头立刻 clearTimeout，之后按客户端节奏慢慢传。 */
-async function v115Proxy(req, res, url, pick, rel, depth, ck) {
+async function v115Proxy(req, res, url, pick, rel, depth, ck, ua) {
   depth = depth || 0
-  const hdrs = { 'User-Agent': V115_UA, 'Referer': V115_ORIGIN + '/', 'Accept': '*/*' }
+  const _pt0 = Date.now()
+  /* ua：这条链是用哪个 UA 从 115 换出来的，向 CDN 取流就必须用同一个 UA（否则 403 no cookie）。 */
+  const hdrs = { 'User-Agent': ua || V115_UA, 'Referer': V115_ORIGIN + '/', 'Accept': '*/*' }
   /* CDN 侧的 auth_cookie（由 downurl 一并返回）：缺了它 CDN 直接 403 {"message":"no cookie"} */
   if (ck) hdrs.Cookie = ck
   if (req.headers.range) hdrs.Range = req.headers.range
@@ -3151,6 +4022,7 @@ async function v115Proxy(req, res, url, pick, rel, depth, ck) {
     return res.end('115 取流失败：' + e.message)
   }
   clearTimeout(timer)
+  if (depth === 0) console.log('[115代] CDN 响应头 ' + (Date.now() - _pt0) + 'ms status=' + rs.status + ' range=' + (req.headers.range || '-') + ' ck=' + (ck ? '1' : '0'))
   const loc = rs.headers.get('location')
   if ([301, 302, 303, 307, 308].includes(rs.status) && loc && depth < 3) {
     try { if (rs.body) rs.body.cancel().catch(() => {}) } catch (_) {}
@@ -3160,9 +4032,18 @@ async function v115Proxy(req, res, url, pick, rel, depth, ck) {
     try { if (rs.body) rs.body.cancel().catch(() => {}) } catch (_) {}
     if (depth < 2) {
       const pn = (v115RelParse(rel) || { n: 1 }).n
-      V115_URL.delete(pn + '|' + pick)               // 直链多半过期了 → 重取再试
-      const next = await v115DownURL(pick, pn, 'high').catch(() => null)
-      if (next && next.url) return v115Proxy(req, res, next.url, pick, rel, depth + 1, next.cookie)
+      let next = null
+      try {
+        if (ua) {
+          /* 浏览器 UA 取链的路径：清掉这条 UA 的缓存，用同一个 UA 重新换链（跨 UA 换链必 403） */
+          V115_URL_UA.delete(pn + '|' + pick + '|' + ua)
+          next = await v115DownURLForBrowser(pick, pn, ua)
+        } else {
+          V115_URL.delete(pn + '|' + pick)             // 直链多半过期了 → 重取再试
+          next = await v115DownURL(pick, pn, 'high')
+        }
+      } catch (_) { next = null }
+      if (next && next.url) return v115Proxy(req, res, next.url, pick, rel, depth + 1, next.cookie, ua)
     }
   }
   if (rs.status !== 200 && rs.status !== 206) {
@@ -3193,7 +4074,14 @@ async function v115Proxy(req, res, url, pick, rel, depth, ck) {
    * 失败/超时一律原样透传 —— 绝不能因为这一步让本来能播的片子播不了。 */
   let patch = null
   if (HEV1_RETAG && isMp4Rel(rel)) {
-    try { patch = await hev1PatchFor115(pick, url, ck, hev1TotalOf(rs.headers)) } catch (_) { patch = null }
+    /* hev1→hvc1 重打标只为 Apple 系（AVFoundation 只认 hvc1）。显式传了浏览器 UA 且是 Chromium 系
+     * （115Browser / Chrome / Edge）时跳过：Chrome 自己能播 hev1，而探测要额外读 1~10MB moov 再等 1~3s，
+     * 会把中转的起播拖慢。?relay=1 等没传 UA 的调用保持原样。 */
+    const uS = String(ua || '')
+    const needRetag = !ua || /iPhone|iPad|iPod/i.test(uS) || (/Macintosh/i.test(uS) && !/Chrom(e|ium)\/|Edg\//i.test(uS))
+    if (needRetag) {
+      try { patch = await hev1PatchFor115(pick, url, ck, hev1TotalOf(rs.headers)) } catch (_) { patch = null }
+    }
   }
   if (finished || res.destroyed) { stop(); return }     // 探测期间客户端可能已经断开
   if (patch) body.pipe(hev1Transform(patch, hev1AbsStart(rs.headers))).pipe(res)
@@ -3213,13 +4101,107 @@ function v115PlayErrText(e, n) {
 }
 
 /* 播放入口：relVideo → pick → 直链 → 代理 */
-async function v115Serve(req, res, rel) {
-  const pn = (v115RelParse(rel) || { n: 1 }).n
-  const pick = v115PickOf(rel)
-  if (!pick) {
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
-    return res.end('115 条目缺少文件标识（pickcode）。请在「添加影片 → 全部重新扫描」后再试')
+/* ---------- 115 直链播放（302，2026-12-11，抄自 NAS 上的 91）----------
+ * 以前这里一律中转：服务端取到 CDN 直链后把 body 一直转发给浏览器。代价是整部片子的流量
+ * 都要从 NAS 出口走一遍，11.8GB 的片就是 11.8GB 的中转。实测 91（ghcr.io/nianzhibai/91）
+ * 的 /p/stream/115/<fileID> 全是 302，浏览器直接跟到 CDN 就能播 —— 直链本身带签名，
+ * 不需要 Cookie / Referer。
+ *
+ * 那为什么还留中转？两个理由，都是「非 302 不可」：
+ *   ① hev1 / dvhe 的 mp4 要在流里改 4 个字节打标（Apple 只认 hvc1），302 之后我们碰不到字节；
+ *   ② 115 的策略历史上变过（某些时段 CDN 要 auth_cookie），所以**不假设**直链始终可直连：
+ *      每拿到一条新直链先不带任何凭据打一发 1 字节 Range 探一下，通了才 302，不通自动退回中转。
+ *      探测结果按 pickcode 缓存（通 3 分钟 / 不通 1 分钟），不会每次播放都多打一发。
+ *
+ * 想强制走中转：URL 上加 ?relay=1（给不跟 302 的第三方播放器/调试用），或关掉设置里的
+ * 「115 直链播放」。 */
+const V115_DIRECT = new Map()          // pn|pick -> { ok, exp }
+const V115_DIRECT_TTL = 3 * 60 * 1000
+const V115_PROBE_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+
+function v115DirectOn() {
+  try { const v = ((CFG || {}).uiPrefs || {}).v115direct; return !(v === '0' || v === 0 || v === 'false') } catch (_) { return true }
+}
+function v115ForceRelay(req) {
+  try { return String(new URL(req.url, 'http://x').searchParams.get('relay') || '') === '1' } catch (_) { return false }
+}
+/* ?fresh=1：前端播放器出错自救时带上来，表示「别用你缓存里那条直链，重新去 115 要一条」。
+ * 为什么需要它：直链按 (账号,pick,UA) 缓存 4 分钟，而 115 的直链本身也可能提前失效
+ * （CDN 换节点 / 风控临时 403）。此时浏览器重新请求 /media/115:… 只会原样拿到**同一条**废链，
+ * 前端就会陷入「报错 → 重取 → 还是那条 → 再报错」的死循环。带上 fresh=1 直接跳过缓存，
+ * 一轮就能换到新票。 */
+function v115FreshWanted(req) {
+  try { return String(new URL(req.url, 'http://x').searchParams.get('fresh') || '') === '1' } catch (_) { return false }
+}
+/* 浏览器能不能直接吃这条直链：不带 Cookie、不带 Referer（302 时发 Referrer-Policy: no-referrer），
+ * 只带 Range: bytes=0-0 —— 与 <video> 起播时发的第一个请求同形。
+ * ⚠ UA 必须与「取链时用的 UA」一致：115 的 CDN 把直链和取链 UA 绑在一起，
+ *   换 UA 一律回 403 {"message":"no cookie"}（2026-12-11 实测，见 /api/115/lib/diag302）。 */
+async function v115DirectProbe(url, pn, pick, ua) {
+  ua = ua || V115_PROBE_UA
+  const k = pn + '|' + pick + '|' + ua
+  const hit = V115_DIRECT.get(k)
+  if (hit && hit.exp > Date.now()) return hit.ok
+  let ok = false
+  try {
+    const rsp = await fetch(url, {
+      headers: { Range: 'bytes=0-0', 'User-Agent': ua, Accept: '*/*' },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(5000)
+    })
+    ok = rsp.status === 206 || rsp.status === 200
+    if (!ok) {
+      let t = ''
+      try { t = await rsp.text() } catch (_) {}
+      console.log('[115] 直链探测未通过：HTTP ' + rsp.status + ' pn=' + pn + ' ua=' + String(ua).slice(-46) + ' → ' + String(t).replace(/\s+/g, ' ').slice(0, 160))
+    }
+    try { if (rsp.body) rsp.body.cancel().catch(() => {}) } catch (_) {}
+  } catch (e) { ok = false; console.log('[115] 直链探测异常：' + ((e && e.message) || e) + ' ua=' + String(ua).slice(-40)) }
+  V115_DIRECT.set(k, { ok, exp: Date.now() + (ok ? V115_DIRECT_TTL : 60 * 1000) })
+  if (V115_DIRECT.size > 120) V115_DIRECT.delete(V115_DIRECT.keys().next().value)
+  return ok
+}
+
+/* 取一条「给浏览器直接吃」的直链：必须用**浏览器自己的 UA** 去换。
+ * 实测（2026-12-11，ABF-325，/api/115/lib/diag302）：
+ *   115Browser UA 取链 → Chrome UA 探 = 403 no cookie
+ *   Chrome UA     取链 → Chrome UA 探 = 206
+ * 91 也是这么干的（drives/p115 把请求头 UA 一路传进 DownloadWithUA）。
+ * 结果按 (账号, pickcode, UA) 缓存 4 分钟，与 V115_URL 同一套时效口径。 */
+const V115_URL_UA = new Map()          // pn|pick|ua -> { url, exp }
+/* 并发合并（2026-12-15）：<video> 起播时会同时发 HEAD + GET、以及多个 Range 请求，
+ * 每个 /media 都会走这里取链。115 一慢就出现「5 个请求各取一次 × 各重试 3 轮」的风暴，
+ * 互相挤占节流队列、把 502 拖到 20 秒以上。同一 (账号,pick,UA) 同时只跑一次取链，其余等同一个 Promise。 */
+const V115_URL_UA_BUSY = new Map()
+async function v115DownURLForBrowser(pick, n, ua) {
+  n = Math.max(1, parseInt(n, 10) || 1)
+  ua = String(ua || '').trim() || V115_PROBE_UA
+  const ck = n + '|' + pick + '|' + ua
+  const hit = V115_URL_UA.get(ck)
+  if (hit && hit.exp > Date.now()) return { url: hit.url, cookie: hit.cookie || '' }
+  const busy = V115_URL_UA_BUSY.get(ck)
+  if (busy) return busy
+  const job = v115DownURLForBrowserOnce(pick, n, ua, ck)
+  V115_URL_UA_BUSY.set(ck, job)
+  try { return await job } finally { if (V115_URL_UA_BUSY.get(ck) === job) V115_URL_UA_BUSY.delete(ck) }
+}
+async function v115DownURLForBrowserOnce(pick, n, ua, ck) {
+  let got = null
+  /* 用户自建 302 服务优先（与 v115DownURL 同序；那种服务不校验 UA） */
+  const tpl = String(v115Cfg(n).linkTpl || '').trim()
+  if (tpl) {
+    const u = tpl.replace(/\{\{?pick(code)?\}?\}/gi, encodeURIComponent(pick)).replace(/\{\{?uid\}?\}/gi, v115Uid(n))
+    try { const r = await v115Follow(u, n, 'high'); if (r) got = { url: r, cookie: '' } } catch (_) {}
   }
+  if (!got) got = await v115DownURLByApi(pick, n, 'high', ua)
+  if (!got || !got.url) throw new Error('115 没有返回可供浏览器直连的链接')
+  V115_URL_UA.set(ck, { url: got.url, cookie: got.cookie || '', exp: Date.now() + 4 * 60 * 1000 })
+  if (V115_URL_UA.size > 60) V115_URL_UA.delete(V115_URL_UA.keys().next().value)
+  return got
+}
+
+/* 显式走中转（?relay=1 / 设置里关了直链 / hev1 需要改字节）：只有这几条「非 302 不可」的路径才到这里 */
+async function v115RelayServe(req, res, rel, pick, pn) {
   let down = null
   try { down = await v115DownURL(pick, pn, 'high') }
   catch (e) {
@@ -3227,6 +4209,77 @@ async function v115Serve(req, res, rel) {
     return res.end(v115PlayErrText(e, pn))
   }
   return v115Proxy(req, res, down.url, pick, rel, 0, down.cookie)
+}
+
+async function v115Serve(req, res, rel) {
+  const pn = (v115RelParse(rel) || { n: 1 }).n
+  const pick = v115PickOf(rel)
+  if (!pick) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+    return res.end('115 条目缺少文件标识（pickcode）。请在「添加影片 → 全部重新扫描」后再试')
+  }
+  const ua = String(req.headers['user-agent'] || '')
+
+  /* ---------- 显式中转：?relay=1（内部抽帧 / 第三方播放器）或用户在设置里关掉了直链 ---------- */
+  if (v115ForceRelay(req) || !v115DirectOn()) {
+    return v115RelayServe(req, res, rel, pick, pn)
+  }
+
+  /* ---------- hev1 例外：Apple 只认 hvc1，必须在流里改 4 字节 → 只能中转。
+   * 这是**编码兼容**的硬需求，不是网络兜底；Chrome / Windows 端不受影响，始终 302。 ---------- */
+  if (HEV1_RETAG && isMp4Rel(rel)) {
+    const c = hev1CacheGet('V|' + pick)                  // 详情页预热时已经探过
+    let needPatch = !!(c && c.offsets && c.offsets.length)
+    if (!c) {
+      /* 还没探过（直接从墙上点播、没走详情页预热）时按客户端判：
+       * 只有 Apple 系（Safari / WKWebView / iOS）会被 hev1 卡成黑屏，这类先中转；
+       * ⚠ Mac 上 Chrome 的 UA 也带 Macintosh + Safari/…，所以必须先排掉 Chromium 系。 */
+      const apple = /iPhone|iPad|iPod/i.test(ua) || (/Macintosh/i.test(ua) && !/Chrom(e|ium)\/|Edg\//i.test(ua))
+      if (apple) needPatch = true
+    }
+    if (needPatch) return v115RelayServe(req, res, rel, pick, pn)
+  }
+
+  /* ---------- 网盘一律 302（2026-12-14 用户口径）----------
+   * 直链取不到时**绝不退回 NAS 中转**：中转会把整部片流量压到 NAS 出口，弱网下越退越卡，
+   * 而且用户明确要求「网盘一律 302」。这里改为丢掉缓存、重取一条新直链再试（最多 3 轮）——
+   * 直链过期 / CDN 换节点 / 风控临时 403 都能靠换链自救；仍失败就快速报错让前端重试，
+   * 而不是悄悄把带宽甩回 NAS。 */
+  const ckName = pn + '|' + pick + '|' + (String(ua).trim() || V115_PROBE_UA)
+  /* 前端带上 ?fresh=1（上一轮那条直链已被 <video> 判死）→ 先把旧链与旧探测结论清掉。
+   * 不清的话会把同一条废链原样再 302 回去，前端就成了「报错 → 重取 → 还是那条 → 再报错」的死循环。 */
+  if (v115FreshWanted(req)) { V115_URL_UA.delete(ckName); V115_DIRECT.delete(ckName) }
+  let lastErr = '取直链失败'
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      if (attempt > 0) {                                  // 重试前清掉旧链与旧探测结论，强制重新取
+        V115_URL_UA.delete(ckName)
+        V115_DIRECT.delete(ckName)
+      }
+      const dl = await v115DownURLForBrowser(pick, pn, ua)
+      /* 2026-12-15：115Browser（以及部分客户端 UA）取链时 115 会返回 auth_cookie，CDN 强制校验
+       * 请求必须带这个 cookie（不带 → 403 {"message":"no cookie"}）。302 之后浏览器跨域根本带不上
+       * NAS 返回的 Set-Cookie，所以这种链不能 302，只能由 NAS 原样转发字节流（不转码、不压画质）。
+       * 实测：Chrome UA 取链不带 auth_cookie，仍走 302 直连零带宽。 */
+      if (dl.cookie) {
+        console.log('[115] 该客户端 UA 的直链需要 auth_cookie → 原流转发：' + rel.slice(0, 70) + ' pn=' + pn)
+        return v115Proxy(req, res, dl.url, pick, rel, 0, dl.cookie, ua)
+      }
+      if (await v115DirectProbe(dl.url, pn, pick, ua)) {
+        res.writeHead(302, {
+          Location: dl.url,
+          'Referrer-Policy': 'no-referrer',               // 带 Referer 过去容易被 CDN 当盗链（91 同款）
+          'Cache-Control': 'no-store'
+        })
+        return res.end()
+      }
+      lastErr = '直链探测未通过'
+    } catch (e) { lastErr = (e && e.message) || '取直链失败' }
+    if (attempt < 1) await new Promise(r => setTimeout(r, 300))
+  }
+  console.log('[115] 播放取链失败：' + rel.slice(0, 80) + ' pn=' + pn + ' err=' + lastErr + ' ua=' + String(ua).slice(-46))
+  res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' })
+  return res.end('115 直链暂时不可达（' + lastErr + '）。没有走 NAS 中转 —— 请稍后重试，或检查 115 Cookie 是否失效。')
 }
 
 /* relVideo → pickcode：先查内存表（扫描时填的），没有再翻已扫描出来的条目（重启后未重扫也能播） */
@@ -3501,15 +4554,16 @@ async function davList(kind, p, force, n) {
 }
 
 /* 递归遍历一个 WebDAV 媒体库根，产出与本地 / 115 walk 同构的条目：{ vpath, size, mtime, name } */
-async function davWalk(kind, root, onDir, force) {
+async function davWalk(kind, root, onDir, force, onFile) {
   const n = Math.max(1, parseInt(root && root.acct, 10) || 1)   // 账号号随 root 走
   const pref = davPref(kind, n)
   const files = []
   const base = String(root.path || '').replace(/^\/+|\/+$/g, '')
   const t0 = Date.now()
   let dirs = 0, err0 = null
+  let truncated = false   // 撞上限 → 遍历不完整（不能据此判删除）
   const rec = async (p, rel, depth) => {
-    if (files.length >= DAV_MAX_FILES || dirs >= DAV_MAX_DIRS) return
+    if (files.length >= DAV_MAX_FILES || dirs >= DAV_MAX_DIRS) { truncated = true; return }
     /* 扫描中途点了「停止扫描」→ 立即收手（每个子目录一次检查）。
      * 之前只在大根循环处检查，一个根内部（光鸭整树可能上百目录）完全不理会取消，
      * 用户按了停止要干等几分钟 —— 就是他看到的「停止没用」。 */
@@ -3523,11 +4577,16 @@ async function davWalk(kind, root, onDir, force) {
       if (f.isDir) {
         if (depth < 12) { dirs++; if (onDir) onDir(rp); await rec(f.path.replace(/^\/+/, ''), rp, depth + 1) }
       } else if (VIDEO_EXT.includes(extOf(f.name))) {
-        files.push({ vpath: pref + rp, size: f.size, mtime: f.mtime, name: f.name })
+        const _vp = pref + rp
+        files.push({ vpath: _vp, size: f.size, mtime: f.mtime, name: f.name })
+        if (SCAN.running) scSrcGet(davInst(kind, n)).found++
+        /* 边扫描边刮削（2026-12-17）：同 115，文件一发现就通知扫描层 */
+        if (onFile) { try { onFile(_vp) } catch (_) {} }
       }
     }
   }
   await rec(base, base, 0)
+  if (truncated) files.truncated = true
   console.log('[' + kind + (n > 1 ? '@' + n : '') + '] 遍历「' + (root.name || root.path || '/') + '」：' + files.length + ' 个视频 / ' + dirs + ' 个目录，用时 ' + (Date.now() - t0) + 'ms')
   if (err0) {
     if (!files.length) throw err0
@@ -4010,7 +5069,7 @@ async function davFindAllByCode(ccode, force) {
       if (!davReady(kind, n)) continue
       const inst = davInst(kind, n)
       if (DAV_AUTH[inst] && DAV_AUTH[inst].ok === false) { DAV_FIND_NOTE = davLabel(kind) + (n > 1 ? '（账号 ' + n + '）' : '') + '：' + DAV_AUTH[inst].err; continue }
-      for (const root0 of davRoots(kind, n)) {
+      for (const root0 of davWalkRoots(kind, n)) {
         const root = Object.assign({}, root0, { acct: n })
         let files = []
         try { files = await davWalk(kind, root, null, force !== false) }
@@ -4073,6 +5132,177 @@ const RE_DATE_CODE = /(?:^|[^0-9A-Za-z])(\d{6})[-_](\d{2,4})(?![0-9])/
 /* 无码厂站名（mdc-ng 原文：(?i)carib、(?i)1pon|mura|paco、(?i)heydouga、(?i)heyzo、(?i)(tokyo.*hot)…）
  * 出现在文件名尾段时既是站点标识，也是「无码」的依据（如 ABC-123-CARIB）。 */
 const RE_UNC_SITE = /(?:^|[-_. ])(?:carib|1pon|mura|paco|10mu|muramura|pacopacomama|tokyo-?hot|heydouga|heyzo|xxx-av)(?=$|[-_. ])/i
+/* ★ 有码大厂否决（2026-12-14 用户反馈 MIDA-454）——
+ * 番号命中下面这些厂牌 = 日本正规有码厂的作品，天然不可能无码（MIDA=ムーディーズ / SNIS=S1 /
+ * IPX=アイデアポケット / ABP=プレステージ / ADN=アタッカーズ / JUL=マドンナ …）。
+ * 它们出现在 /无码/ 目录里只可能是破解版或流出片；而按用户 2026-12-14 的口径
+ * 「破解 / 流出 不算无码」，所以**书架位置不能把它们洗成无码** —— 目录那条证据要在厂牌面前让位。
+ * 只收十拿九稳的大厂：不确定的 label（MD / DSAM / S2M / MGS 这类）不进来，宁可不动。 */
+const CENSORED_LABEL = /^(?:SNIS|SSIS|SONE|SOAV|MIDE|MIDD|MIDA|MIDV|IPX|IPZZ|IPZ|IPTD|IPVV|ABP|ABW|PRED|START|STARS|ADN|SHKD|RBD|SSPD|JUL|JUFE|JUX|FSDSS|FSD|MUKD|MUDR|SSNI|IDBD|WAAA|HND|JUY|WANZ|MIAA|MXGS|DASS|MIGD|SOE|FNS|NSPS|MXBD)$/i
+/* 从「文件名尾段 / 番号」里取 label（MIDA-454 / MIDA454 / MIDA_454 都认）
+ * ⚠ 两种情况都要支持，顺序不能反：
+ *   ① 带分隔符，label 尾部可以挂 1 位数字 —— FC2-2915808 是 FC2 不是 FC（少这一位 FC2 整柜判不出无码）
+ *   ② 不带分隔符 —— PMC123 / HEYZO3902 的 label 是 PMC / HEYZO
+ * 纯数字开头的番号（200GANA-3372 素人系）两个分支都不匹配，返回 ''。 */
+const labelOfCode = c => {
+  const s = String(c || '')
+  /* 前缀里可以夹多个数字：CW3D2DBD-16 / MCB3DBD-24 / S2MBD-01 / SC1-05（旧正则只许尾部挂 1 位，
+   * 这几个厂牌全被提成空串，整批无码片因此被标成有码） */
+  let m = s.match(/^([A-Za-z][A-Za-z0-9]{1,11})[-_\s]\d/)
+  if (m) return m[1].toUpperCase()
+  m = s.match(/^([A-Za-z]{2,6}\d?)[-_\s]\d/)
+  if (m) return m[1].toUpperCase()
+  m = s.match(/^([A-Za-z]{2,6})\d{2,}/)
+  return m ? m[1].toUpperCase() : ''
+}
+const isCensoredLabel = c => {
+  const L = labelOfCode(c)
+  return !!L && CENSORED_LABEL.test(L)
+}
+/* ===== 无码厂牌清单（2026-12-14 用户口径定稿：无码只看厂牌，一个字节的路径都不读）=====
+ *
+ * 为什么必须砍掉路径判据（旧实现的真实后果，实测 4076 条）：
+ *   · 整库都堆在 `115:/AV/刮削完毕/无码/…` 下，混进去的有码片（MIDA-454=ムーディーズ）
+ *     仅凭「书架位置」就被算成无码 —— 用户反馈的就是这个；
+ *   · 反过来 FC2 那一整柜 576 部（FC2-PPV 素人，实为无码）在 `/FC2/` 下，
+ *     因为目录名不叫「无码」，437 部被判成有码；
+ *   · 同一部 FC2，93 部在 /无码/ 里标无码、53 部在 /FC2/ 里标无码、437 部标有码 ——
+ *     同一个厂牌的片，分类居然取决于用户把它放进哪个文件夹，这套判据本身就不成立。
+ *
+ * 现在唯一权威 = 厂牌。三类证据，按优先级：
+ *   ① 番号 label 命中 UNC_LABEL（最硬：番号是片自带的，不是人给的）
+ *   ② studio 字段命中 UNC_STUDIO（番号被改名搞丢时的兜底）
+ *   ③ 无码站惯用的日期式番号 042826-001（carib / 1pondo / 10musume / paco / mura 通用写法）
+ * 另加两条「不是厂牌、但同样与书架无关」的证据：
+ *   ④ 刮削元数据（标题 / genres）里明确写着 無修正 / 无码
+ *   ⑤ 国产自制：没有番号、没有厂牌，标题是中文（有汉字、无假名）—— 出品方就是个人
+ * CENSORED_LABEL 里的有码大厂永远否决上面任何一条（万一日后有人往清单里加错）。
+ *
+ * 清单来源：拿实测片库跑「label × 有码/无码」交叉表，只收 100% 落在同一侧的厂牌，
+ * 混在一侧的（MXBD 1/3、MIGD 1/26…）一律不收，避免把有码片洗白。
+ */
+const UNC_LABEL = new Set([
+  /* —— 日本无码厂（番号前缀即厂牌）—— */
+  'HEYZO', 'HEY',                       // HEYZO
+  'SKY', 'SKYHD',                       // スカイハイエンターテインメント
+  'SMBD', 'SMD',                        // スーパーモデルメディア（S Model）
+  'CWP', 'CWPBD', 'CW3D2DBD',           // キャットウォーク ポイズン
+  'BT', 'PT', 'CT',                     // スタジオテリヤキ
+  'DSAM',                               // サムライポルノ
+  'LAF', 'LAFBD', 'LLDV',               // ラフォーレ ガール
+  'MCBD', 'MCDV', 'MCB3DBD',            // メルシーボークー
+  'GACHI', 'GACHIP', 'GACHIG',          // ガチん娘（Gachinco）
+  'JUKUJO',                             // Jukujo
+  'DRC',                                // CATCHEYE
+  'TS',                                 // モデスト
+  'RED', 'RHJ',                         // レッドホット（Tokyo Hot 系）
+  'FC2',                                // FC2-PPV 素人投稿（个人撮影，无码）
+  'MESUBUTA', 'LUXURE', 'GQUEEN', 'GAREA', 'GIRI',
+  /* —— 欧美 —— */
+  'XART', 'BLACKED', 'BRAZZERS', 'TUSHY', 'VIXEN', 'PRIVATE', 'EVILANGEL', 'PENTHOUSE',
+  /* —— 国产自制厂（国内片没有马赛克概念，出品方即厂牌）——
+   * 爱豆传媒(IDG) / 三只狼(SZL) / NHAV 这些有自己的番号体系，靠清单比靠标题语言可靠。
+   * 不收 2 字母以下的 label（ID / MT 这类太短，容易撞日本厂），宁可交给中文标题判定。 */
+  'TZ', 'MD', 'MDL', 'MDWP', 'MDSJ', 'MSD', 'JDSY', 'VNS', 'TM', 'TMW', 'GD', 'XKG',
+  'IDG', 'SZL', 'NHAV', 'EP',
+  /* —— 实测片库里 100% 落在无码一侧的小厂 / 系列 ——
+   * 来源：拿全库 4076 条跑「label × 有码/无码」交叉表，只收「该 label 下全部条目都是无码」的，
+   * 混在一侧的一律不收（WAAA 1/32、MXGS 1/25、MIGD 1/26 这类就是混的，已进 CENSORED_LABEL）。
+   * 这些厂牌单看番号前缀就能判，比「它躺在哪个文件夹」可靠。 */
+  'PMC', 'PMX', 'S2M', 'S2MBD', 'CCDV', 'CDRP', 'CWDV', 'DRGBD', 'SMDV', 'MGS', 'TMG',
+  'TT', 'MA', 'MGL', 'LAS', 'SHYN', 'GO', 'COM', 'MG', 'LL', 'JIRO', 'GOD', 'EB', 'JS', 'KG',
+  'MDX', 'MDCM', 'BLX', 'BLXC', 'CZBD', 'DSAMBD', 'PH', 'SSKX', 'MAI', 'MUBD', 'CYC', 'MW',
+  'FPP', 'PB', 'TRP', 'MMDV', 'SSKP', 'MMGH', 'MAD', 'SC1', 'SC2', 'SC3', 'SC4', 'SC5',
+  'MLT', 'GEDO', 'GETS', 'SSDV', 'JKS', 'MIAD', 'YUU', 'EMP', 'CWM'
+])
+/* studio 名（日文厂牌全名）——番号被改名/合辑拆散时靠它兜底。
+ * 只收「>=3 条且 100% 无码」的厂，混合的一律不进（アルファー 3/1、ブレーン 3/2 就不收）。 */
+const UNC_STUDIO = new Set([
+  'スーパーモデルメディア', 'スカイハイエンターテインメント', 'Tokyo Hot', 'キャットウォーク',
+  'ラフォーレ ガール', 'HEYZO', 'レッドホットコレクション', 'スタジオテリヤキ',
+  '10musume', 'サムライポルノ', 'CATCHEYE', 'モデスト', 'メルシーボークー',
+  'ムゲンエンターテインメント', 'SASUKE', 'Climax Zipang', 'レッド',
+  '映天', '光夜蝶', 'マイコ ピクチャーズ', 'サイクロン', 'フェアリー',
+  'ドールハウス', 'ピンクパンチャー', 'トラトラトラ', 'Tコンテンツ', 'TMクリエイト', 'Penthouse'
+])
+/* 无码站惯用的日期式番号：042826-001 / 042826-01（carib / 1pondo / 10musume / paco / mura）。
+ * 注意只认「6 位日期 + 编号」这种整串形态，不能放宽到 `[\d-]{4,}` ——
+ * 那会把 489155.com@START-633 的域名数字当成无码番号（实测踩过，见 videoTagsOf 注释）。 */
+const RE_UNC_DATE_CODE = /^\d{6}[-_]\d{2,4}$/
+/* 数字开头的无码站番号（10MU-123 / 1PON-123 / 1000GIRI-xxx），label 提取规则要求字母开头，走这条兜底 */
+const RE_UNC_SITE_CODE = /^(?:10mu|1pon|1pondo|paco|mura|muramura|pacopacomama|carib(?:bean)?(?:com)?|heydouga|4030|1000giri|mesubuta|luxure|honnamatv|91cm|roselip|s2m|s2mbd|mk3d2dbd)[-_\s]?\d/i
+/* 刮削元数据里的硬证据：無修正 / 无码。
+ * ⚠ 三类反例必须排掉（都实测踩过）：
+ *   ·「無碼割れ」= 马赛克破损，是有码片的类别词，不是无码（HMN-690 就是栽在这）；
+ *   ·「无码破解 / 无码流出」是破解版标题写法，按用户口径也不算无码；
+ *   ·「伪无码 / 假无码」同理。 */
+const RE_UNC_WORD = /無修正|无修正|无码|無碼|uncensored/i
+const RE_UNC_WORD_NEG = /無碼割れ|無碼割|无码破解|無碼破解|无码流出|無碼流出|伪无码|假无码/i
+/* Tokyo Hot 的 n1234 / k1234：单字母 + 数字。labelOfCode 要求 2 个字母起，所以单独兜一条。
+ * 这是用户库里 96 部「東熱」片的唯一识别方式（番号就长这样，没有厂牌字段）。 */
+const RE_TOKYOHOT = /^[nk]\d{3,5}$/i
+/* 中文标题（国自制片）判据 —— 三个条件同时满足才认，缺一不可：
+ *   ① 连续 4 个以上汉字：`破解`/`流出` 这类两字后缀是中文但不构成标题（GVG-824-破解 就栽在这）
+ *   ② 完全没有假名：`々`(U+3005) 也算日文标志，FNS-039「AI彼女 藤井蘭々」靠它挡住
+ *   ③ 不含 破解/流出/無碼割れ 这类"版本词"：那些是日文作品的属性，不是国产标志
+ * 另外只在**没有 label 的条目**上启用（见 isUncBrand）：国产厂有番号体系（IDG/SZL/NHAV），
+ * 走清单更准；一旦对全部条目放开，FALENO 那种纯汉字日文标题就会被误判成国产。 */
+const RE_HAN_RUN = /\p{Script=Han}{4,}/u
+const RE_UNC_NEG_MARK = /破解|流出|無碼割|无码破解|无码流出/i
+/* 假名 + 々（U+3005）都算日文特征 */
+const RE_KANA = /[\u3040-\u30ff\u3005]/
+
+/* ★ 唯一权威的无码判定。参数里**故意没有 rel / path / 目录名** ——
+ * 想加路径判据的人先看上面那段注释：加回去就会重现 MIDA-454 与 FC2 那 437 部的问题。 */
+function isUncBrand(code, studio, title, genres) {
+  const L = labelOfCode(code)
+  if (L && CENSORED_LABEL.test(L)) return false              // 有码大厂永久否决
+  if (L && UNC_LABEL.has(L)) return true
+  if (studio && UNC_STUDIO.has(String(studio).trim())) return true
+  const c = String(code || '')
+  if (RE_UNC_DATE_CODE.test(c)) return true
+  if (RE_UNC_SITE_CODE.test(c)) return true
+  if (RE_TOKYOHOT.test(c)) return true
+  /* 文件名里直接写着无码站名（ABC-123-CARIB / madoubt.com…HEYZO-3901）——番号解析失败时的兜底 */
+  if (RE_UNC_SITE.test(c)) return true
+  if (RE_UNC_WORD.test(String(title || '') + ' ' + (Array.isArray(genres) ? genres.join(' ') : '')) &&
+      !RE_UNC_WORD_NEG.test(String(title || '') + ' ' + (Array.isArray(genres) ? genres.join(' ') : ''))) return true
+  /* 国产自制：只有「无 label」的条目才走这条（国产厂有番号的走清单，见 UNC_LABEL）。
+   * 判据 = 中文标题（总汉字 >=5）且完全没有假名 —— 不拿「破解 / 流出」当否决：
+   * 探花 / 自拍合集的标题本来就叫「…视频流出」，拿它否决会把 275 部国产整批挤出无码页；
+   * 而真正带版本后缀的（GVG-824-破解）都有番号 label，根本走不到这条。 */
+  const ti = String(title || '')
+  const hanTotal = (ti.match(/\p{Script=Han}/gu) || []).length
+  if (!L && hanTotal >= 4 && !RE_KANA.test(ti)) return true
+  return false
+}
+/* 厂牌维度无码判定（2026-12-15 用户口径拆分）：只看番号厂牌 / 厂商 / 无码站体系，不读标题关键词。
+ * 无码专页按厂牌归类用这一层；普通影片库「无码」分类筛的是「非无码厂牌 + 带无码标签」的影片。 */
+function isUncBrandOnly(code, studio) {
+  const L = labelOfCode(code)
+  if (L && CENSORED_LABEL.test(L)) return false
+  if (L && UNC_LABEL.has(L)) return true
+  if (studio && UNC_STUDIO.has(String(studio).trim())) return true
+  const c = String(code || '')
+  if (RE_UNC_DATE_CODE.test(c)) return true
+  if (RE_UNC_SITE_CODE.test(c)) return true
+  if (RE_TOKYOHOT.test(c)) return true
+  if (RE_UNC_SITE.test(c)) return true
+  return false
+}
+/* 国产自制（无番号中文标题）：归无码专页的国产/探花组 */
+function isUncDomestic(code, title) {
+  const L = labelOfCode(code)
+  if (L && CENSORED_LABEL.test(L)) return false
+  const ti = String(title || '')
+  const hanRun = (ti.match(/\p{Script=Han}+/gu) || []).reduce((m, s) => Math.max(m, s.length), 0)
+  return !L && hanRun >= 4 && !RE_KANA.test(ti) && !(RE_UNC_NEG_MARK.test(ti) && hanRun < 8)
+}
+/* 影片级「无码标签」：标题/类别写明 無修正/无码/uncensored（排除否定写法） */
+function isMetaUnc(title, genres) {
+  const tx = String(title || '') + ' ' + (Array.isArray(genres) ? genres.join(' ') : '')
+  return RE_UNC_WORD.test(tx) && !RE_UNC_WORD_NEG.test(tx)
+}
 /* 三种常规番号写法；匹配不上返回 null（交给调用方决定怎么兜底） */
 const parseCodeFrom = base => {
   let m = base.match(/^([\dA-Za-z]{2,10})-(\d{2,7})(?:[ -].*)?$/)   // STARS-238 / 300MIUM-1415 / 092126-001-CARIB（后缀丢弃）
@@ -4102,7 +5332,24 @@ const RE_EMBED_NODASH = /([A-Za-z]{2,6})(\d{3,7})/
 const SUFFIX_UNC = /(restored|uncensored|uncut|leaked|decensored|de-?censored|無修正|无修正)/i
 /* 显式碟标（mdc-ng 也作独立属性）：ABC-123-CD2 / -disc2 / -part3 / -vol2 / .CD1 。
  * 边界用 [-_. ] 限定，避免误中 MCD-123（cd 前无分隔符）或 CD-R（后接字母非数字）。 */
-const RE_DISC_EXPLICIT = /(?:^|[-_. ])(?:cd|disc|part|vol)[-_. ]?(\d{1,2})(?![a-z0-9])/i
+const RE_DISC_EXPLICIT = /(?:^|[-_. ])(?:cd|disc|disk|part|vol)[-_. ]?(\d{1,2})(?![a-z0-9])/i
+/* 显式碟标只在「结尾」或「后面只剩版本尾标（-破解 / -中字 / -C / -4K…）」时才算盘号：
+ * 否则「071611-137 天使と悪魔 Vol.3 鈴木里美.mp4」这类标题里带 Vol.3 的会被误当第 3 盘。
+ * 盘号上限与 discOf 对齐到 99（老片 n0200-cd14.wmv 实测就有 cd14）。 */
+function discAttrOf(ctx) {
+  const s = String(ctx || '')
+  let best = 0
+  const re = new RegExp(RE_DISC_EXPLICIT.source, 'gi')
+  let m
+  while ((m = re.exec(s))) {
+    const tail = s.slice(m.index + m[0].length)
+    if (!tail || DISC_TAG_TAIL.test(tail)) {
+      const n = parseInt(m[1], 10)
+      if (n >= 1 && n <= 99) best = n
+    }
+  }
+  return best
+}
 function detectAttrs(code, ctx) {
   const a = { uncensored: false, cd: 0, subtitle: false }
   if (SUFFIX_UNC.test(ctx || '')) a.uncensored = true
@@ -4116,8 +5363,8 @@ function detectAttrs(code, ctx) {
     else if (L === 'U') a.uncensored = true
   }
   /* 显式碟标（优先级高于紧贴字母，二者同时出现时以显式数字为准） */
-  const dm = (ctx || '').match(RE_DISC_EXPLICIT)
-  if (dm) { const n = parseInt(dm[1], 10); if (n >= 1 && n <= 9) a.cd = n }
+  const dn = discAttrOf(ctx)
+  if (dn) a.cd = dn
   return a
 }
 /* mdc-ng 式 studio 专属规则：覆盖通用正则漏掉 / 误判的厂牌前缀。
@@ -4193,8 +5440,9 @@ const parseName = name => {
   if (hit) return withAttrs(hit.code, hit.title, base)
   const emb2 = extractEmbeddedCode(base)
   if (emb2) return withAttrs(emb2, (base.replace(emb2, '').replace(/\s+/g, ' ').trim() || base), base)
-  /* 真·无番号：返回空 code（而非垃圾串），老老实实进「识别失败待处理」让用户在卡片里手填 */
-  return { code: '', title: base, uncensored: false, cd: 0, subtitle: false }
+  /* 真·无番号：返回空 code（而非垃圾串），老老实实进「识别失败待处理」让用户在卡片里手填。
+   * 分盘标记仍要识别（StrandedTeens.14.04.10-cd1 这种西片靠它并入同一部）。 */
+  return { code: '', title: base, uncensored: false, cd: discOf(base), subtitle: false }
 }
 
 /* ---------- NFO 解析（Kodi 格式，正则版） ---------- */
@@ -4234,6 +5482,12 @@ function imgBufSize(b) {
         return { h: b.readUInt16BE(i + 5), w: b.readUInt16BE(i + 7) }
       i += 2 + b.readUInt16BE(i + 2)
     }
+  }
+  if (b.length > 30 && b.subarray(8, 12).toString('binary') === 'WEBP') {  // WebP（麻豆区等只给 webp）
+    const t = b.subarray(12, 16).toString('binary')
+    if (t === 'VP8X') return { w: 1 + b.readUIntLE(24, 3), h: 1 + b.readUIntLE(27, 3) }
+    if (t === 'VP8 ') return { w: b.readUInt16LE(26) & 0x3fff, h: b.readUInt16LE(28) & 0x3fff }
+    if (t === 'VP8L') { const n = b.readUInt32LE(21); return { w: (n & 0x3fff) + 1, h: ((n >> 14) & 0x3fff) + 1 } }
   }
   return null
 }
@@ -4625,8 +5879,27 @@ const SCAN = {
    * treeBypassFor = 按账号的「N 天到期」全量。两者都在 scScanReset 里定死，本轮不变。 */
   treeBypassAll: false, treeBypassFor: [],
   added: 0, removed: 0,   // 本轮新增/消失的条目数（C 方案：前端据此决定要不要提示「扫描完成」）
+  /* 按来源实例的实时进度（2026-12-14）：key = 'local' | 'pan115' | 'pan115@2' | 'webdav' | 'guangya' …
+   * found 已发现视频文件 / scanned 匹配阶段已处理 / inLib 已确认入库 / added 本轮新入库 / skippedSmall 体积过滤跳过。
+   * 媒体源卡片据此在扫描期间显示「影片：扫描到 X 部，入库 Y 部」。 */
+  src: {},
   pendingScope: null,   // 扫描期间又来了新的 rescan(scope)：扫完按这个 scope 续跑（null = 全量）
   skippedSmall: 0   // 被「入库最小体积」挡掉的文件数（进度面板用来说明条目数为何少于视频数）
+}
+/* 来源实例 key：与 sourcesPayload / vpath 前缀同一套（pan115 / pan115@2 / webdav / guangya / local） */
+function scSrcKeyOfVp(vp) {
+  const p = v115RelParse(vp)
+  if (p) return 'pan115' + (p.n > 1 ? '@' + p.n : '')
+  const d = davSplitRel(vp)
+  if (d) return davInst(d.kind, d.n)
+  return 'local'
+}
+function scSrcGet(key) {
+  const k = String(key || 'local')
+  if (!SCAN.src) SCAN.src = {}
+  let s = SCAN.src[k]
+  if (!s) s = SCAN.src[k] = { found: 0, scanned: 0, inLib: 0, added: 0, skippedSmall: 0 }
+  return s
 }
 /* 扫描可中断点：取消时抛 SCAN_CANCELLED（区别于真错误），并且只在真正该中断时抛 */
 function scScanCheck() { if (SCAN.cancel) throw new Error(SCAN_CANCELLED) }
@@ -4658,13 +5931,14 @@ function scScanReset(isFull) {
   SCAN.skippedSmall = 0
   SCAN.treeHit = 0; SCAN.treeLive = 0; SCAN.v115Req = 0
   SCAN.added = 0; SCAN.removed = 0
+  SCAN.src = {}
   /* 一次性开关在这里「抬起」并清掉：本轮所有账号统一按它的值走（见 v115TreeFullDue 注释）。
    * ⚠ 只有**全量扫描**才消费它 —— 定向扫描不碰，否则用户点的「全部重新扫描」会被一个
    *   插队的定向扫描吃掉，真正该全量的那一轮反而吃了缓存。 */
   SCAN.treeBypassAll = !!V115_TREE_FORCE_ONCE && !!isFull
   if (isFull) V115_TREE_FORCE_ONCE = false
   SCAN.treeBypassFor = []
-  SCAN.libsTotal = LIBS.length
+  SCAN.libsTotal = localWalkLibs(LIBS).length
   SCAN.startedAt = Date.now(); SCAN.finishedAt = 0
 }
 /* 请求取消（幂等）：不在扫描中也安全调用，返回当前状态让前端统一处理 */
@@ -4694,7 +5968,78 @@ async function scanAsync(scope) {
   scScanReset(!scope)   // !scope = 全量扫描（只有它会消费「手动重扫强制全量」那个一次性开关）
   /* 本轮扫描全程复用这一个快照：扫描是长任务，中途改设置不该让前后半程判据不一致 */
   const minB = scanMinBytes()
+  /* 增量校准（2026-12-17）：记录本轮「完整且无错」遍历成功的根的 vptr 前缀。
+   * 这些根下的旧条目如果本轮没再出现 → 确实在网盘/磁盘上被删了，收尾时摘掉；
+   * 没被扫到（别的根/定向扫描范围外）或中途出错（Cookie 失效、风控、取消、撞上限）→ 照旧保留旧条目。 */
+  const cleanRoots = []
+  const addCleanRoot = (pref, pathStr) => {
+    const b = String(pathStr || '').replace(/^\/+|\/+$/g, '')
+    const p = b ? (pref.replace(/\/+$/, '') + '/' + b) : pref.replace(/\/+$/, '')
+    if (!cleanRoots.includes(p)) cleanRoots.push(p)
+  }
+  const underCleanRoot = rv => cleanRoots.some(c => rv === c || rv.indexOf(c + '/') === 0)
   const yieldLoop = () => new Promise(r => setImmediate(r))
+  /* ---------- 边扫描边刮削（2026-12-17）----------
+   * 旧流程：整轮扫描（115 逐目录列目录实测能占 20~25 分钟）全部走完 → 匹配 → 才在 scanAsync 尾部
+   * autoQueueMissingCovers() 一次性入队刮削；新片多时等于白等半小时才开始刮。
+   * 现在遍历阶段（v115Walk/davWalk 的 onFile 回调）每发现一个「上次库里没有」的视频文件就立刻
+   * 解析番号：合法、没刮过、不在失败冷却期 → 节流成批塞进后台刮削队列（4 个 worker 立刻开工）。
+   * 扫描结束进入匹配阶段时这些番号大多已刮好，enrichFromCache 直接带上封面/标题/演员。
+   * 只入队刮削、不提前建库条目：条目仍由扫描统一产出，避免破坏「扫描期间 LIB 不被半成品覆写」。
+   * 关闭自动刮削（autoScrapeNew=false）时整段 no-op，保持老行为。 */
+  const liveScrape = (() => {
+    const noop = () => {}
+    if (CFG.autoScrapeNew === false) return { consider: noop, flush: noop }
+    const known = new Set()
+    try { for (const it of ((DATA && DATA.items) || [])) if (it && it.relVideo) known.add(it.relVideo) } catch (_) {}
+    try {
+      const sv = loadScanResult()
+      if (sv && Array.isArray(sv.items)) for (const it of sv.items) if (it && it.relVideo) known.add(it.relVideo)
+    } catch (_) {}
+    const failCool = new Map()
+    try {
+      scrapeHistLoad()
+      const now0 = Date.now()
+      for (const h of (SCRAPE_HIST.list || [])) {
+        if (h && h.ok === false && h.at && now0 - h.at < SCRAPE_FAIL_COOL_MS) failCool.set(bare(String(h.code || '')), 1)
+      }
+    } catch (_) {}
+    const seenFiles = new Set(), seenCodes = new Set()
+    let buf = [], last = 0, timer = null
+    const flush = () => {
+      if (timer) { clearTimeout(timer); timer = null }
+      if (!buf.length) return
+      const codes = buf; buf = []
+      last = Date.now()
+      if (SCAN.cancel) return
+      try {
+        autoIngestQueue(codes, '扫描')
+        SCAN.autoQueued = (SCAN.autoQueued || 0) + codes.length
+        console.log('[scan] 边扫描边刮削：新片入队 ' + codes.length + ' 个（' + codes.slice(0, 3).join('、') + (codes.length > 3 ? ' 等' : '') + '）')
+      } catch (_) {}
+    }
+    const consider = vp => {
+      try {
+        if (!vp || SCAN.cancel) return
+        if (known.has(vp) || seenFiles.has(vp)) return
+        seenFiles.add(vp)
+        let code = ''
+        try { code = norm(parseName(vp).code) } catch (_) {}
+        if (!code || !autoScrapeCodeOk(code)) return
+        const C = String(code).toUpperCase()
+        if (seenCodes.has(C) || failCool.has(bare(C))) return
+        seenCodes.add(C)
+        try { const m = readMovieCache(C); if (m && m.scraped) return } catch (_) {}
+        buf.push(C)
+        if (buf.length >= 12 || Date.now() - last >= 10000) flush()
+        else if (!timer) {
+          timer = setTimeout(() => { timer = null; flush() }, 8000)
+          if (timer.unref) timer.unref()
+        }
+      } catch (_) {}
+    }
+    return { consider, flush }
+  })()
   try {
     /* 单遍遍历（walk+index 合并）：一次 readdir 同时收集视频与目录媒体快照，
      * 目录树只读一遍、每个目录只 readdir 一次（原来 walkAsync + indexImgs 各读一遍，白翻一倍时间）。
@@ -4732,8 +6077,12 @@ async function scanAsync(scope) {
         try {
           if (sr.kind === 'v115') {
             SCAN.current = '115：' + nm
+            const _n115 = parseInt(sr.root.acct, 10) || 1
+            scSrcGet('pan115' + (_n115 > 1 ? '@' + _n115 : ''))
             /* force=true：定向扫描是用户点名动作，要拿最新列表，不吃 10 分钟列目录快照 */
-            for (const f of await v115Walk(sr.root, () => { SCAN.dirs++ }, true)) {
+            const fl = await v115Walk(sr.root, () => { SCAN.dirs++ }, true, liveScrape.consider)
+            if (!fl.err && !fl.truncated) addCleanRoot(v115Pref(_n115), sr.root.path)
+            for (const f of fl) {
               V115_MAP.set(f.vpath, { pick: f.pick, size: f.size, mtime: f.mtime, name: f.name })
               if (seen.has(f.vpath)) continue
               seen.add(f.vpath); videos.push(f.vpath); v115Count++
@@ -4741,7 +6090,11 @@ async function scanAsync(scope) {
             }
           } else if (sr.kind === 'guangya' || sr.kind === 'webdav') {
             SCAN.current = davLabel(sr.kind) + '：' + nm
-            for (const f of await davWalk(sr.kind, sr.root, () => { SCAN.dirs++ }, true)) {
+            const _ndav = parseInt(sr.root.acct, 10) || 1
+            scSrcGet(davInst(sr.kind, _ndav))
+            const fl = await davWalk(sr.kind, sr.root, () => { SCAN.dirs++ }, true, liveScrape.consider)
+            if (!fl.err && !fl.truncated) addCleanRoot(davPref(sr.kind, _ndav), sr.root.path)
+            for (const f of fl) {
               DAV_MAP.set(f.vpath, { size: f.size, mtime: f.mtime, name: f.name })
               if (seen.has(f.vpath)) continue
               seen.add(f.vpath); videos.push(f.vpath); davCount++
@@ -4756,14 +6109,17 @@ async function scanAsync(scope) {
       }
       console.log('[scan] 定向扫描：' + scope.roots.length + ' 个根，发现 ' + videos.length + ' 个视频文件（其余来源不重扫）')
     }
-    if (!scope) for (let li = 0; li < LIBS.length; li++) {
-      const lib = LIBS[li]
+    const wlibs = localWalkLibs(LIBS)
+    if (wlibs.length < LIBS.length) console.log('[scan] 本地库跳过了 ' + (LIBS.length - wlibs.length) + ' 个被包含的根目录（避免重复遍历同一棵子树）')
+    if (!scope) for (let li = 0; li < wlibs.length; li++) {
+      const lib = wlibs[li]
+      if (li === 0) scSrcGet('local')
       SCAN.libsDone = li; SCAN.current = path.basename(lib) || lib
       /* 顶层库目录强制 readdir（skipStat=true）：必须列出子目录才能发现新增的影片目录 */
       for (const v of await walkAsync(lib, [], () => {
         SCAN.dirs++
         if (SCAN.cancel) throw new Error(SCAN_CANCELLED)
-      }, () => { SCAN.found++; SCAN.videos = SCAN.found }, snapshot, newDircache, true)) {
+      }, () => { SCAN.found++; SCAN.videos = SCAN.found; scSrcGet('local').found++ }, snapshot, newDircache, true)) {
         if (seen.has(v)) continue
         seen.add(v); videos.push(v)
       }
@@ -4782,6 +6138,7 @@ async function scanAsync(scope) {
        * ⚠ 每个账号内用 v115WalkRoots()：嵌套的根只走最外层的那个（请求量减半，见函数注释） */
       for (const n115 of v115AcctList()) {
         if (!v115Ready(n115)) continue
+        scSrcGet('pan115' + (n115 > 1 ? '@' + n115 : ''))
         const allRoots = v115Roots(n115)
         const wroots = v115WalkRoots(allRoots)
         if (wroots.length < allRoots.length) {
@@ -4792,7 +6149,9 @@ async function scanAsync(scope) {
           const root = Object.assign({}, root0, { acct: n115 })
           SCAN.current = '115' + (n115 > 1 ? '@' + n115 : '') + '：' + (root.name || root.path || root.cid)
           try {
-            for (const f of await v115Walk(root, () => { SCAN.dirs++ })) {
+            const fl = await v115Walk(root, () => { SCAN.dirs++ }, undefined, liveScrape.consider)
+            if (!fl.err && !fl.truncated) addCleanRoot(v115Pref(n115), root.path)
+            for (const f of fl) {
               V115_MAP.set(f.vpath, { pick: f.pick, size: f.size, mtime: f.mtime, name: f.name })
               if (seen.has(f.vpath)) continue
               seen.add(f.vpath); videos.push(f.vpath); v115Count++
@@ -4817,12 +6176,20 @@ async function scanAsync(scope) {
       for (const davKind of DAV_KINDS) {
         for (const ndv of davAcctList(davKind)) {
           if (!davReady(davKind, ndv)) continue
-          for (const root0 of davRoots(davKind, ndv)) {
+          scSrcGet(davInst(davKind, ndv))
+          const allDavRoots = davRoots(davKind, ndv)
+          const wDavRoots = davWalkRoots(davKind, ndv, allDavRoots)
+          if (wDavRoots.length < allDavRoots.length) {
+            console.log('[' + davKind + (ndv > 1 ? '@' + ndv : '') + '] 遍历时跳过了 ' + (allDavRoots.length - wDavRoots.length) + ' 个被包含的根目录（避免重复请求同一棵子树）')
+          }
+          for (const root0 of wDavRoots) {
             if (SCAN.cancel) throw new Error(SCAN_CANCELLED)
             const root = Object.assign({}, root0, { acct: ndv })
             SCAN.current = davLabel(davKind) + (ndv > 1 ? '@' + ndv : '') + '：' + (root.name || root.path)
             try {
-              for (const f of await davWalk(davKind, root, () => { SCAN.dirs++ })) {
+              const fl = await davWalk(davKind, root, () => { SCAN.dirs++ }, undefined, liveScrape.consider)
+              if (!fl.err && !fl.truncated) addCleanRoot(davPref(davKind, ndv), root.path)
+              for (const f of fl) {
                 DAV_MAP.set(f.vpath, { size: f.size, mtime: f.mtime, name: f.name })
                 if (seen.has(f.vpath)) continue
                 seen.add(f.vpath); videos.push(f.vpath); davCount++
@@ -4852,9 +6219,12 @@ async function scanAsync(scope) {
      * 现在先快照旧条目，渐进落盘时新条目按番号覆盖旧条目、没扫到的旧条目保留，
      * 用户重扫期间切页面回来看到的 LIB 始终包含原来已有的影片。
      * ★ 增量扫描复用：_priorMap 同时是「未变影片直接复用上次结果」的来源（见 matchOne）。 */
+    /* 身份键：有文件按路径（同番号多盘/多版本各占一条），无文件的在线资料才按番号。
+     * 不能拿番号当键 —— 渐进刷新时同番号的其余分盘会被挤掉（与 2026-12-17 启动恢复同源的问题）。 */
+    const _itKey = it => (it && it.relVideo) ? ('v:' + it.relVideo) : ('c:' + bare(it && it.code))
     const _priorMap = new Map()
     if (DATA && Array.isArray(DATA.items)) {
-      for (const it of DATA.items) _priorMap.set(bare(it.code), it)
+      for (const it of DATA.items) _priorMap.set(_itKey(it), it)
     }
     /* 复用上次磁盘扫描结果（含指纹），用于增量：指纹未变的影片跳过全部网盘 I/O。
      * 内存 DATA 已被用户手动编辑/刮削覆盖的条目不参与复用（以 _priorMap 里的现值为准）。 */
@@ -4870,7 +6240,7 @@ async function scanAsync(scope) {
      * （指纹没变 → 复用、变了 → 重 match），否则既进 seed 又进 items 就是重复条目。 */
     const _scopedSet = scope ? new Set(videos) : null
     if (_scopedSet) {
-      for (const [rv, it] of _savedMap) if (!_scopedSet.has(rv)) items.push(it)
+      for (const [rv, it] of _savedMap) if (!_scopedSet.has(rv) && !underCleanRoot(rv)) items.push(it)
       console.log('[scan] 定向扫描：保留既有条目 ' + items.length + ' 个')
     }
 
@@ -4960,6 +6330,9 @@ async function scanAsync(scope) {
       /* 115 文件不落本地盘，无法解析 moov 取分辨率 → 跳过探测（标签退化为按文件名判定） */
       const pv = is115 ? null : await probeKick(it.relVideo)
       it.tags = videoTagsOf(baseOf(vp) + ' ' + (meta.title || '') + ' ' + (meta.genres || []).join(' '), pv ? pv.w : 0, pv ? pv.h : 0)
+      /* 主分类统一走 normMainTag：国产 → 无码；破解/流出 → 有码；无码厂牌 / 精确 /无码/ 目录 → 无码。
+       * 详见 normMainTag 的注释（口径只此一处，刮削回填与同番号合并都共用）。 */
+      normMainTag(it)
       enrichFromCache(it)   // 缓存里的刮削元数据回填（补空字段 + scraped 标记）
       // 识别失败待处理：没有 nfo 标题、缓存里也没刮到元数据的视频（标题只是文件名解析结果）
       it.pending = !it.scraped && !it.scrapeTitle && !(meta.title || '').trim()
@@ -5019,7 +6392,13 @@ async function scanAsync(scope) {
           reuse.pending = !reuse.scraped && !reuse.scrapeTitle && !(reuse.title || '').trim() ? true : reuse.pending
           /* 复用件也要重判体积：上次入库时阈值可能更松，这轮收紧了就得挡掉。
            * size 早已在复用件里（fp 就是 size:mtime），零额外 I/O。 */
-          if (minB > 0 && reuse.size > 0 && reuse.size < minB) { SCAN.skippedSmall++; SCAN.scanned = reused + rematched; return }
+          if (minB > 0 && reuse.size > 0 && reuse.size < minB) {
+            SCAN.skippedSmall++; SCAN.scanned = reused + rematched
+            /* 体积过滤掉的也算「扫描过」，但不入库 */
+            const _so0 = scSrcGet(scSrcKeyOfVp(vp)); _so0.scanned++; _so0.skippedSmall++
+            return
+          }
+          const _so1 = scSrcGet(scSrcKeyOfVp(vp)); _so1.scanned++; _so1.inLib++
           items.push(reuse); reused++
           /* ⚠ 复用件也必须计入 scanned。原来只在 matchOne 之后累加，于是「全量命中缓存」
            * （todo 为 0、增量扫描的常态）时 scanned 恒为 0 → 进度条卡在 0% 直到扫完才跳100。
@@ -5038,7 +6417,7 @@ async function scanAsync(scope) {
      * flushProgress 复用渐进落盘逻辑：每完成 16 部把 items 挂进 DATA，前端边扫边看。 */
     function flushProgress() {
       const merged = new Map(_priorMap)
-      for (const it of items) merged.set(bare(it.code), it)
+      for (const it of items) merged.set(_itKey(it), it)
       DATA = { root: dataRoot, generated: Date.now(), items: [...merged.values()] }
     }
     const MATCH_CONCURRENCY = 6
@@ -5050,10 +6429,14 @@ async function scanAsync(scope) {
        * 被体积过滤掉的文件也算处理过 —— 否则进度条会停在 100% 之前不动。 */
       rematched++
       SCAN.scanned = reused + rematched
-      if (!it) return   // 体积过滤命中：这个文件不收进影片库（matchOne 返回 null）
+      const _soM = scSrcGet(scSrcKeyOfVp(vp))
+      _soM.scanned++
+      if (!it) { _soM.skippedSmall++; return }   // 体积过滤命中：这个文件不收进影片库（matchOne 返回 null）
       /* ⚠ 必须入列！这行丢了 = 匹配结果全被扔掉，新文件永远进不了影片库
        * （旧库全靠「指纹未变→复用」那条路撑着，所以一直没暴露 —— 2026-10-14 定向扫描实测抓到）。 */
       items.push(it)
+      _soM.inLib++
+      if (!_priorMap.has(_itKey(it))) _soM.added++
       /* 渐进落盘节奏：每 64 部刷一次（原来 16）。配合前端稳定 lid（libStableLid），
        * 扫描期海报墙只做「增量追加」，不重排不换色不闪跳 —— 节奏放缓进一步减少可见抖动。 */
       if (items.length % 64 === 0) { flushProgress(); await yieldLoop() }
@@ -5074,6 +6457,7 @@ async function scanAsync(scope) {
      *   ① 识别失败待处理（无 nfo 标题）且番号可解析；② 有 nfo 标题但**没有海报图**的
      *   （relPoster/webPoster 都没有）—— 海报墙封面空缺的大头。缓存里已刮过的（m.scraped）
      *   不算，直接跳过。⚠ 回填口径见 enrichFromCache：只补空字段，本地 nfo 标题/简介不覆盖。 */
+    liveScrape.flush()
     autoQueueMissingCovers(items, '扫描')
     // root 显示用户配置的真实路径：容器里 MEDIA_ROOT 是挂载点（如 /media），
     // 对用户没意义，优先读 media-path.txt 里写的宿主机完整路径
@@ -5082,12 +6466,22 @@ async function scanAsync(scope) {
      * 本地文件不保留（本轮没扫到 = 确实被删/移走了）。 */
     const finalItems = items.slice()
     const seenRels = new Set(items.map(it => it.relVideo).filter(Boolean))
+    let _prunedNet = 0
+    let _prunedGone = 0
     for (const [rv, it] of _savedMap) {
       if (seenRels.has(rv)) continue
       if (v115Rel(rv) || davRel(rv)) {
+        /* 已经不落在任何收录目录下了 = 用户把这个目录移出了媒体库 → 不再保留。
+         * （只要目录还在收录里，就照旧保留：Cookie 失效/风控漏扫不该清空影片库。） */
+        if (!relUnderConfiguredRoots(rv)) { _prunedNet++; continue }
+        /* 增量校准（2026-12-17）：所在根本轮完整遍历成功（无错、没撞上限、确实扫到了），
+         * 却没再看到这个文件 → 它在网盘/磁盘上确实被删了，摘掉；其它根（没扫到或出错）照旧保留。 */
+        if (underCleanRoot(rv)) { _prunedGone++; continue }
         finalItems.push(it)
       }
     }
+    if (_prunedNet) console.log('[scan] 清理已移出媒体库的目录下的旧条目 ' + _prunedNet + ' 个')
+    if (_prunedGone) console.log('[scan] 校准移除已删除条目 ' + _prunedGone + ' 个（所在目录本轮完整遍历成功、文件已不在）')
     if (finalItems.length > items.length) {
       console.log('[scan] 保留旧网盘条目 ' + (finalItems.length - items.length) + ' 个（未在本轮遍历中命中，Cookie/风控导致）')
     }
@@ -5107,6 +6501,8 @@ async function scanAsync(scope) {
     if (_added || _removed) console.log('[scan] 本轮变化：新增 ' + _added + ' 部、消失 ' + _removed + ' 部')
     finalItems.sort((a, b) => b.mtime - a.mtime)
     DATA = { root: readMediaPathFile() || MEDIA_ROOT, generated: Date.now(), items: finalItems }
+    /* 本轮重新扫到的番号如果之前在「移出媒体库」跳过表里 → 立刻恢复显示（重新收录目录的场景） */
+    try { virtualSkipSync(finalItems) } catch (_) {}
     saveScanResult()   // 落盘：容器重建/更新后重启不必重扫云盘也能立刻显示影片库
     vprobeFlush()   // 分辨率探测结果落盘，重扫不重复解析
     /* 用 DIRCACHE.size 而不是 SCAN.dirs：目录缓存命中的目录不会触发 onDir 回调，
@@ -5154,7 +6550,7 @@ let DATA = null
 let DATA_REV = 0
 /* /data.json 的 gzip 结果缓存：4.6MB JSON 压一次 ~470ms，前端每次进媒体库都拉一次，
  * 不缓存等于每次白白烧半秒 CPU（还和视频流抢主线程）。key 见下面的 gzKey。 */
-let PAY_GZ = { key: '', buf: null }
+let PAY_GZ = { key: '', buf: null, lkey: '', lbuf: null }
 
 /* MEDIA_ROOT 动态基准统一：原生模式下媒体根会随已配置库变化（commonAncestor(LIBS)），
  * 但已扫描出的 relVideo / relPoster 是相对「扫描时的根」存的。一旦两者层级不一致
@@ -5555,7 +6951,7 @@ function sourcesPayload(forceTotal) {
             /* 容量 / 会员 / 账号：只读 10 分钟缓存（v115UserInfo 自己会拉）；没有就 null + 后台补，绝不阻塞本接口。
              * 账号 = /user/info 的脱敏手机号（如 198*****405），卡片上要跟会员状态一起显示（2026-10-13 需求）。 */
             ...(() => {
-              const ui = v115UserCached(n)
+              const ui = v115UserStale(n)
               return {
                 space: ui && ui.total ? { totalFmt: ui.totalFmt, usedFmt: ui.usedFmt, remainFmt: ui.remainFmt, percent: ui.percent } : null,
                 vip: ui ? ui.vip : null,
@@ -6819,9 +8215,11 @@ function bootOfflineCache() {
   let ces = []
   try { ces = fs.readdirSync(mroot, { withFileTypes: true }).filter(x => x.isDirectory()) } catch (_) {}
   const items = []
+  const skipBoot = virtualSkipSet()   // 随媒体源一起移出库的番号：启动兜底也不再铺成「在线资料」
   for (const e of ces) {
     const m = readMovieCache(e.name)
     if (!m || (!m.title && !m.scraped)) continue
+    if (skipBoot.size && skipBoot.has(bare(m.code || e.name))) continue
     const mt = Date.parse(m.scrapedAt || m.fetchedAt || '') || 0
     items.push(enrichFromCache({ code: m.code || e.name, title: m.title || e.name, plot: m.plot || '',
       year: m.year || '', studio: m.studio || '', publisher: m.publisher || '', series: m.series || '',
@@ -6851,17 +8249,41 @@ function bootOfflineCache() {
         })
       const keep = saved.items.filter(it => it && it.relVideo &&
         (v115Rel(it.relVideo) || !libs.length || libs.some(l => !l || it.relVideo === l || it.relVideo.startsWith(l + '/'))))
-      const K = it => String((it && it.code) || (it && it.relVideo) || '').toUpperCase()
-      const map = new Map()
-      for (const it of offline) map.set(K(it), it)
+      /* ⚠ 实体文件条目**绝不能按番号去重**（2026-12-17 修复「VRKM-728 只剩 cd8」）：
+       * 同一番号本来就可以有多个视频文件（CD1/CD2/… 分盘、破解/中字多版本），它们都得留在 items 里；
+       * 展示层的 groupByCode 会按番号并成一条（files[] 列出各盘）。原来这里拿番号当 Map 键，
+       * 每次重启同番号只活下最后一个文件，随后 saveScanResult 落盘把其余盘永久抹掉
+       * （实测：8873 个文件条目被压成 6726 个，VRKM-728-cd1~7 全丢）。
+       * 只有离线缓存条目（无本地视频的纯资料）才按番号去重，且只补「没有任何实体文件占用该番号」的。 */
+      const fileItems = []
+      const haveCode = new Set()
       for (const it of keep) {
         try { enrichFromCache(it) } catch (_) {}
-        const k = K(it), v = map.get(k)
-        if (v) { delete it.cachedOnly; if (!it.mtime && v.mtime) it.mtime = v.mtime }
-        map.set(k, it)
+        delete it.cachedOnly
+        fileItems.push(it)
+        const c = String(it.code || '').toUpperCase()
+        if (c) haveCode.add(c)
       }
-      const merged = [...map.values()].sort((a, b) => (b.mtime || 0) - (a.mtime || 0))
+      const offSeen = new Set()
+      const extra = []
+      for (const it of offline) {
+        const k = String(it.code || '').toUpperCase()
+        if (k && (haveCode.has(k) || offSeen.has(k))) continue
+        if (k) offSeen.add(k)
+        extra.push(it)
+      }
+      const merged = fileItems.concat(extra).sort((a, b) => (b.mtime || 0) - (a.mtime || 0))
       DATA = { root: saneRoot(saved.root) || readMediaPathFile() || MEDIA_ROOT, generated: Date.now(), items: merged }
+      /* 启动即清理「已不在任何收录目录下」的网盘条目（2026-12-11）：
+       * 把某个网盘目录移出媒体库后，旧条目还留在 scan-result.json 里 —— 不在这里清理，
+       * 就得等下一次完整重扫才消失（用户看到的「115 里删了，影片库里还在」就是这么来的）。
+       * 只在配置读到了的前提下做；配置整体丢失/损坏时一个都不删，宁可留着也别误删整库。 */
+      try {
+        if (CFG && (CFG.pan115 || CFG.webdav || CFG.guangya || Array.isArray(CFG.pan115x))) {
+          const _pn = pruneItemsOutsideRoots()
+          if (_pn) console.log('[scan] 启动清理：已移出媒体库目录下的旧条目 ' + _pn + ' 个')
+        }
+      } catch (e) { console.log('[scan] 启动清理跳过（不影响使用）：' + e.message) }
       schedulePreviews()   // 启动恢复扫描结果 → 给实体影片补生成悬停预览
       console.log('[scan] 启动恢复上次扫描结果：本地 ' + keep.length + ' 部 + 离线缓存 ' + offline.length + ' 部 → 共 ' + merged.length + ' 条' +
         (saved.savedAt ? '（结果存于 ' + new Date(saved.savedAt).toLocaleString('zh-CN') + '；要刷新请点重扫）' : ''))
@@ -7173,7 +8595,10 @@ async function movieThumb(code, kind, wantW, lowPrio) {
  * 关键约束：只在图片队列空的时候做 —— 一旦有用户请求进来就立刻让路，绝不抢流水线。
  * 幂等：已存在的档位直接跳过，所以重启不会重复烧 CPU；扫完新片下次启动补上。
  * 手动触发：GET /api/thumbs/warm（返回进度）/ GET /api/thumbs/warm?go=1（开始）。 */
-const WARM_W = { poster: 320, fanart: 400 }
+/* 预热档位（2026-12-14）：从单档扩到三档，覆盖手机竖卡(320)、手机横卡/中卡(400)、桌面 2x(640)。
+ * ⚠ 前端 CARD_W 必须与这里一致（index.html 顶部），否则「换窗口尺寸 → 落到未预热档 → 整批冷生成」，
+ * 正是「有些时候封面加载很慢」的来源。 */
+const WARM_W = { poster: [320, 400, 640], fanart: [320, 400, 640] }
 const THUMB_WARM = { run: null, list: [], i: 0, done: 0, skip: 0, startedAt: 0, finishedAt: 0 }
 /* 扫描用异步 stat（一次性 4400 次 statSync 在机械盘/网盘上能卡住事件循环一两秒，
  * 那正好是首屏最敏感的时刻）。64 个一批并发，够了。 */
@@ -7182,32 +8607,36 @@ async function thumbWarmScan () {
   let codes = []
   try { codes = await fs.promises.readdir(path.join(cacheDir(), 'movies')) } catch (_) { return list }
   const jobs = []
-  for (const code of codes) for (const kind of ['poster', 'fanart']) jobs.push([code, kind])
-  const check = async (code, kind) => {
+  for (const code of codes) for (const kind of ['poster', 'fanart']) for (const w of WARM_W[kind]) jobs.push([code, kind, w])
+  const check = async (code, kind, w) => {
     const src = path.join(cacheDir(), 'movies', code, 'images', kind + '.jpg')
     let st; try { st = await fs.promises.stat(src) } catch (_) { return null }
-    const out = path.join(THUMB_DIR(), code + '-' + kind + '@' + WARM_W[kind] + '.jpg')
+    const out = path.join(THUMB_DIR(), code + '-' + kind + '@' + w + '.jpg')
     try { if ((await fs.promises.stat(out)).mtimeMs >= st.mtimeMs) { THUMB_WARM.skip++; return null } } catch (_) {}
-    return { code: code, kind: kind }
+    return { code: code, kind: kind, w: w }
   }
   for (let i = 0; i < jobs.length; i += 64) {
-    const part = await Promise.all(jobs.slice(i, i + 64).map(j => check(j[0], j[1])))
+    const part = await Promise.all(jobs.slice(i, i + 64).map(j => check(j[0], j[1], j[2])))
     for (const x of part) if (x) list.push(x)
   }
   return list
 }
 async function thumbWarmPump () {
-  /* 并行度 = 线程池大小。原来是「一张一张 await」，等于只开了一条流水线（实测 5 张/秒），
-   * 整个库要跑十几分钟；铺满 6 条才吃得住。 */
-  const par = Math.max(1, IMG_POOL.size)
+  /* ⚠ 2026-12-14 降强度：预热扩到 3 档后工作量 ×3，原来「2 并发 + 20ms 间隔」实测把 4 核
+   * 吃到 260%、首页响应从 1.7ms 拖到 40~75ms、healthcheck 直接超时判 unhealthy ——
+   * 预热本该是「悄悄把图备好」，结果自己成了卡顿源，正好制造用户抱怨的「有时候很慢」。
+   * 改为并发 1、每张之间歇 150ms：CPU 占用降到 ~1/5，用户请求随时能插进来先走。
+   * 慢一点没关系（后台一次性任务），不打断浏览才是第一原则。 */
+  const par = 1
+  const gap = () => new Promise(r => setTimeout(r, 150))
   const next = async () => {
     while (THUMB_WARM.i < THUMB_WARM.list.length) {
       /* 有用户在等图 → 让路（队列里除了自己的低优先级活以外还有东西就歇一下） */
-      if (IMG_POOL.q.some(t => !t.low)) { await new Promise(r => setTimeout(r, 200)); continue }
+      if (IMG_POOL.q.some(t => !t.low)) { await new Promise(r => setTimeout(r, 400)); continue }
       const it = THUMB_WARM.list[THUMB_WARM.i++]
-      try { await movieThumb(it.code, it.kind, WARM_W[it.kind], true) } catch (_) {}
+      try { await movieThumb(it.code, it.kind, it.w, true) } catch (_) {}
       THUMB_WARM.done++
-      await new Promise(r => setTimeout(r, 20))
+      await gap()
     }
   }
   await Promise.all(Array.from({ length: par }, next))
@@ -7380,19 +8809,35 @@ function streamWith(res, rs, patch, absStart) {
   })
   /* ⚠️ 2026-10-10 加读超时：网盘挂载偶发「连接还在但一个字节都不来」（占位文件回源慢/挂载抖动）。
    * 没有超时的话这条连接会永久占着，播放器就一直等 → 卡住。
-   * 只在「开了头但迟迟没数据」时计时；正常传输每有数据就重新计时，不会误杀。*/
+   * ⚠️ 2026-12-14 修「弱网下每半分钟断一次」：
+   *   原来只在 rs 的 'data' 上重新计时。但 pipe 遇到客户端慢（手机 4G / 隔墙 WiFi）会触发背压 ——
+   *   res.write() 返回 false → 主动 rs.pause() 等 drain。**这段时间一个 data 事件都不会有**，
+   *   30 秒一到就被当成「上游卡死」把流掐了 → 用户看到的现象正是「播一会儿断一下、自动重连」。
+   *   现在三处判定：① 有 data 就重新计时；② 客户端 drain 也重新计时；
+   *   ③ 超时那一刻如果 rs 还处于 pause（= 在等客户端收数据，不是上游没数据），不算卡死，再等一轮；
+   *      但连续等满 BACKPRESSURE_MAX 次（≈10 分钟）就断开，避免客户端彻底装死时连接永久挂着。 */
   let idle = null
+  let bpArms = 0
   const IDLE_MS = 30000
+  const BACKPRESSURE_MAX = 20
   const arm = () => {
     if (idle) clearTimeout(idle)
     idle = setTimeout(() => {
+      /* 背压中：是我们让上游停的，不是上游不给数据 */
+      if (rs.isPaused && rs.isPaused() && bpArms < BACKPRESSURE_MAX) {
+        bpArms++
+        arm()
+        return
+      }
       console.error('[stream] 读取超时（' + IDLE_MS / 1000 + 's 无数据），断开该连接')
       try { rs.destroy(new Error('idle timeout')) } catch (_) {}
       try { res.destroy() } catch (_) {}
     }, IDLE_MS)
     if (idle.unref) idle.unref()
   }
-  rs.on('data', arm)
+  rs.on('data', () => { bpArms = 0; arm() })
+  /* 客户端终于把缓冲排空了 → 也算「有进展」，重新给 30 秒 */
+  try { res.on('drain', () => { bpArms = 0; arm() }) } catch (_) {}
   rs.on('end', () => { if (idle) { clearTimeout(idle); idle = null } })
   rs.on('close', () => { if (idle) { clearTimeout(idle); idle = null } })
   arm()
@@ -7867,9 +9312,17 @@ const cnormJa = s => String(s || '')
  * relay 仓库的 roster.json —— GitHub Actions 每日自动从 minnano 全量同步，数据 T+1 新鲜、国内直连可达。 */
 let RELAY_ROSTER_IDX = null
 let RELAY_ROSTER_TS = 0
+const RELAY_ROSTER_LOCAL = path.join(cacheDir(), 'relay-roster-cache.json')
 async function relayRosterIndex() {
   if (RELAY_ROSTER_IDX && Date.now() - RELAY_ROSTER_TS < 6 * 3600 * 1000) return RELAY_ROSTER_IDX
-  const arr = await relayJson('roster.json', 30000)
+  let arr = null
+  /* 本地快照（cache/relay-roster-cache.json，48h 内有效）：NAS 到 GitHub 带宽很窄，17MB 现场下要 2~5 分钟，
+   * 有快照先解析快照（名字→mnid 匹配离线秒回）；过期/没有才联网拉。 */
+  try {
+    const st = fs.statSync(RELAY_ROSTER_LOCAL)
+    if (Date.now() - st.mtimeMs < 48 * 3600 * 1000) arr = JSON.parse(fs.readFileSync(RELAY_ROSTER_LOCAL, 'utf8'))
+  } catch (_) {}
+  if (!Array.isArray(arr) || !arr.length) arr = await relayJson('roster.json', 300000)
   if (!Array.isArray(arr) || !arr.length) return RELAY_ROSTER_IDX
   const byMnid = new Map(), byName = new Map()
   for (const a of arr) {
@@ -8158,7 +9611,7 @@ async function avatarOnline(key) {
   const urls = []
   if (a && a.mimg) urls.push(String(a.mimg))
   if (a && a.iconRemote) urls.push(String(a.iconRemote))
-  if (!urls.length) return null
+  if (!urls.length && !a) return null
   /* 负缓存 6 小时：无代理环境 miss 是常态（源被墙），10 分钟太短——每 10 分钟整页头像又慢一遍。
    * 用户改代理配置时会自动清空（见 /api/config），不用担心配了代理后一直不重试。 */
   if (AVA_ONLINE_FAIL.get(key) > Date.now() - 6 * 60 * 60 * 1000) return null
@@ -8180,6 +9633,19 @@ async function avatarOnline(key) {
         if (isImgBuf(b)) {
           try { fs.mkdirSync(path.join(cacheDir(), 'actors'), { recursive: true }); fs.writeFileSync(path.join(cacheDir(), 'actors', key + '.jpg'), b) } catch (_) {}
           return b
+        }
+      } catch (_) {}
+    }
+    /* ③ Gfriends 头像库兜底：只在索引已落盘时用（不在图片请求里触发大索引下载） */
+    if (a) {
+      try {
+        const gu = gfFind(gfMapCached(), a)
+        if (gu) {
+          const gb = await gfFetchImg(gu)
+          if (isImgBuf(gb)) {
+            try { fs.mkdirSync(path.join(cacheDir(), 'actors'), { recursive: true }); fs.writeFileSync(path.join(cacheDir(), 'actors', key + '.jpg'), gb) } catch (_) {}
+            return gb
+          }
         }
       } catch (_) {}
     }
@@ -8350,6 +9816,266 @@ function writeExtraRoster(list) {
   fs.writeFileSync(t, JSON.stringify(list, dropEmpty, 1))
   fs.renameSync(t, EXTRA_ROSTER)
 }
+/* ---------- 空壳演员资料补全（2026-12-17） ----------
+ * 问题：榜单自动建档（rankUpdateAsync 的 fresh）/ 旧版本地建档只写了 name+mnid+videoCount+msrc，
+ * 资料从没抓过 → 点进女优页全是「——」；icon 字段也没写（本地 mn<id>.jpg 其实就在镜像里、relay 也备了图），
+ * 页面上连头像都不显示（例：十和ひかる mnid 404326 → /actresses/mn404326.jpg 就在本地）。
+ * 注意：relay 的 roster.json 跟本地同一份 minnano 名册，这些条目在中转里同样是空壳，靠它补不了。
+ * 做法：扫主名册 + 附加名册里的「空壳」记录（无 icon 且没有任何资料字段），直接抓 minnano 资料页
+ * （mnid 已知直抓；没有 mnid 先按名搜）解析资料、补 alias/tags/rel、写回 icon 指针（后续有头像在线兜底）。
+ * 已有 icon 或任意资料字段的记录一律不动（保护老数据与用户手工编辑）。
+ * 触发：启动后一次 + 每 6h 检查 + 榜单更新/名册同步收尾 + POST /api/actor/enrich 手动。 */
+const ACTOR_STUB_KEYS = ['birthday', 'height', 'breast', 'waist', 'hip', 'cup', 'furi', 'agency', 'debut', 'debutDate', 'period', 'blood', 'place', 'hobby', 'shoe', 'blog', 'official', 'nick', 'mimg', 'tags', 'alias', 'rel']
+function actorIsStub(a) {
+  if (!a || !a.name || a.icon) return false
+  for (const k of ACTOR_STUB_KEYS) {
+    const v = a[k]
+    if (v !== undefined && v !== null && v !== '' && !(Array.isArray(v) && !v.length)) return false
+  }
+  return true
+}
+const ENRICH = { running: false, at: 0, stats: null }
+async function actorEnrichOnce(trigger) {
+  if (ENRICH.running) return { ok: false, error: '正在补全中' }
+  ENRICH.running = true
+  const stats = ENRICH.stats = { at: Date.now(), trigger: String(trigger || ''), total: 0, done: 0, ok: 0, fail: 0, unmatched: 0, unmatchedList: [], main: 0, extra: 0 }
+  try {
+    let main = []
+    try { main = JSON.parse(fs.readFileSync(ROSTER, 'utf8')) } catch (_) {}
+    if (!Array.isArray(main)) main = []
+    const extra = readExtraRoster()
+    const jobs = []
+    for (const a of main) if (actorIsStub(a)) jobs.push({ a, main: true })
+    for (const a of extra) if (actorIsStub(a)) jobs.push({ a, main: false })
+    stats.total = jobs.length
+    stats.noMnid = jobs.filter(j => !String(j.a.mnid || '').replace(/\D/g, '')).length
+    if (!jobs.length) { console.log('[actor-enrich] %s：没有空壳记录需要补全', stats.trigger); return { ok: true, stats } }
+    console.log('[actor-enrich] %s：空壳 %d 条（主名册 %d / 附加名册 %d，其中无 mnid %d 条会按名查 relay 名册定位），开始抓 minnano 资料页…', stats.trigger, stats.total, jobs.filter(j => j.main).length, jobs.filter(j => !j.main).length, stats.noMnid)
+    const cmv = v => (v ? String(v).replace(/cm$/i, '') + 'cm' : '')
+    let ptr = 0
+    const worker = async () => {
+      while (ptr < jobs.length && ENRICH.running) {
+        const job = jobs[ptr++]
+        const a = job.a
+        try {
+          let mnid = String(a.mnid || '').replace(/\D/g, '')
+          if (!mnid) {
+            /* 无 mnid 的本地建档：按名字/别名查 relay 全量名册定位 mnid（快照命中则离线完成） */
+            try {
+              const ridx = await relayRosterIndex()
+              const rr = ridx && (ridx.byName.get(cnormJa(a.name)) || (Array.isArray(a.alias) ? a.alias.map(x => ridx.byName.get(cnormJa(x))).find(Boolean) : null))
+              if (rr && rr.mnid) mnid = String(rr.mnid).replace(/\D/g, '')
+            } catch (_) {}
+          }
+          if (!mnid) { stats.unmatched++; if (stats.unmatchedList.length < 40) stats.unmatchedList.push(a.name); stats.done++; continue }
+          let prof = null
+          for (let i = 0; i < 2 && !prof; i++) {
+            const r = await mnGetFollow(MN_BASE + 'actress' + mnid + '.html', false)
+            if (r && r.body) {
+              const pp = parseMinnanoProfile(r.body)
+              if (pp && (pp.birthday || pp.height || (pp.tags && pp.tags.length) || (pp.canon && pp.canon !== a.name && pp.birthday))) prof = pp
+            }
+          }
+          if (!prof) { stats.fail++; stats.done++; if (stats.fail <= 15) console.log('[actor-enrich] 抓取失败：%s（mnid %s）', a.name, mnid); continue }
+          const setv = (k, v) => { if (v && String(v) !== String(a[k] == null ? '' : a[k])) a[k] = v }
+          setv('birthday', prof.birthday)
+          setv('height', cmv(prof.height))
+          setv('breast', cmv(prof.bust))
+          setv('cup', prof.cup)
+          setv('waist', cmv(prof.waist))
+          setv('hip', cmv(prof.hip))
+          setv('shoe', cmv(prof.shoe))
+          setv('blood', prof.blood)
+          setv('place', prof.place)
+          setv('hobby', prof.hobby)
+          setv('period', prof.period)
+          setv('debut', prof.debut)
+          setv('agency', prof.agency)
+          setv('blog', prof.blog)
+          setv('nick', prof.nick)
+          setv('official', prof.official)
+          setv('msrc', MN_BASE + 'actress' + mnid + '.html')
+          setv('mimg', prof.avatarUrl)
+          if (String(a.mnid || '') !== mnid) a.mnid = mnid
+          if (Array.isArray(prof.tags) && prof.tags.length) a.tags = prof.tags
+          if (Array.isArray(prof.rel) && prof.rel.length) a.rel = prof.rel.map(x => String(x && x.id != null ? x.id : x)).filter(Boolean)
+          const al = Array.from(new Set([].concat(Array.isArray(a.alias) ? a.alias : [], Array.isArray(prof.alias) ? prof.alias : []).filter(x => x && x !== a.name)))
+          if (al.length) a.alias = al
+          if (!a.icon) a.icon = '/actresses/' + avaKey(a, mnid) + '.jpg'
+          if (job.main) stats.main++; else stats.extra++
+          stats.ok++
+          await new Promise(s => setTimeout(s, 100))
+        } catch (_) { stats.fail++ }
+        stats.done++
+        if (stats.done % 20 === 0) console.log('[actor-enrich] %s 进度 %d/%d（ok=%d fail=%d 未匹配=%d）', stats.trigger, stats.done, stats.total, stats.ok, stats.fail, stats.unmatched)
+      }
+    }
+    await Promise.all([worker(), worker(), worker()])
+    if (stats.main) { const tmp = ROSTER + '.enrich'; fs.writeFileSync(tmp, JSON.stringify(main, dropEmpty)); fs.renameSync(tmp, ROSTER) }
+    if (stats.extra) writeExtraRoster(extra)
+    if (stats.main || stats.extra) { AVA_ONLINE_INDEX = null; ROSTER_MERGE.key = '' }
+    ENRICH.at = Date.now()
+    console.log('[actor-enrich] %s 完成：补全 %d 人（主 %d / 附加 %d），失败 %d，未匹配 %d', stats.trigger, stats.ok, stats.main, stats.extra, stats.fail, stats.unmatched)
+    return { ok: true, stats }
+  } catch (e) {
+    stats.error = String((e && e.message) || e)
+    console.log('[actor-enrich] %s 失败：%s', stats.trigger, stats.error)
+    return { ok: false, error: stats.error }
+  } finally {
+    ENRICH.running = false
+  }
+}
+
+/* ---------- Gfriends 头像库（2026-12-17，借鉴 MDC-NG/MDCx） ----------
+ * gfriends/gfriends：社区维护的 GitHub 头像索引（Filetree.json）+ Content/ 图片库。
+ * 通道统一用 jsDelivr（raw 对 6MB 级文件常超时）；规范化成 { "名字.jpg": 图片URL } 存 cache/gfriends.json，7 天有效。
+ * 两个用途：① 头像在线兜底最后一档（avatarOnline，只在索引已落盘时用，不在图片请求里触发下载）
+ *          ② 后台批量补缺：只补本地没有头像文件且未锁定的演员，写到 cache/actors/；不动已有/锁定头像。 */
+const GFRIENDS_FILE = path.join(cacheDir(), 'gfriends.json')
+const GF_PREFIX = 'https://cdn.jsdelivr.net/gh/gfriends/gfriends@master/Content/'
+let GF_MAP = null, GF_LOADING = null, GF_STATS = null
+function gfMapCached() {
+  if (GF_MAP) return GF_MAP
+  try {
+    const st = fs.statSync(GFRIENDS_FILE)
+    if (Date.now() - st.mtimeMs < 30 * 86400 * 1000) {
+      const o = JSON.parse(fs.readFileSync(GFRIENDS_FILE, 'utf8'))
+      if (o && typeof o === 'object' && Object.keys(o).length > 100) { GF_MAP = o; return GF_MAP }
+    }
+  } catch (_) {}
+  return null
+}
+async function gfMapLoad(force) {
+  if (GF_MAP && !force) return GF_MAP
+  if (GF_LOADING) return GF_LOADING
+  GF_LOADING = (async () => {
+    try {
+      if (!force) {
+        try {
+          const st = fs.statSync(GFRIENDS_FILE)
+          if (Date.now() - st.mtimeMs < 7 * 86400 * 1000) {
+            const o = JSON.parse(fs.readFileSync(GFRIENDS_FILE, 'utf8'))
+            if (o && typeof o === 'object' && Object.keys(o).length > 100) { GF_MAP = o; return GF_MAP }
+          }
+        } catch (_) {}
+      }
+      const urls = ['https://cdn.jsdelivr.net/gh/gfriends/gfriends@master/Filetree.json', 'https://raw.githubusercontent.com/gfriends/gfriends/master/Filetree.json']
+      let raw = null
+      for (const u of urls) {
+        try {
+          const r = await fetch(u, { signal: AbortSignal.timeout(300000) })
+          if (r.ok) { const b = Buffer.from(await r.arrayBuffer()); if (b.length > 10000) { raw = b; break } }
+        } catch (_) {}
+      }
+      if (!raw) { console.log('[gfriends] 索引下载失败（jsDelivr / raw 均不可达）'); return GF_MAP }
+      const j = JSON.parse(raw.toString('utf8'))
+      const content = (j && j.Content) || {}
+      const map = {}
+      const enc = x => String(x).split('/').map(encodeURIComponent).join('/')
+      for (const folder of Object.keys(content).sort()) {
+        const items = content[folder] || {}
+        for (const key of Object.keys(items)) {
+          if (map[key]) continue
+          const file = String(items[key] || '').split('?')[0]
+          if (!file) continue
+          map[key] = GF_PREFIX + enc(folder) + '/' + enc(file)
+        }
+      }
+      if (Object.keys(map).length) {
+        GF_MAP = map
+        try { fs.writeFileSync(GFRIENDS_FILE + '.tmp', JSON.stringify(map)); fs.renameSync(GFRIENDS_FILE + '.tmp', GFRIENDS_FILE) } catch (_) {}
+        console.log('[gfriends] 索引已更新：%d 个名字', Object.keys(map).length)
+      }
+      return GF_MAP
+    } catch (e) { console.log('[gfriends] 索引处理失败：%s', e.message); return GF_MAP } finally { GF_LOADING = null }
+  })()
+  return GF_LOADING
+}
+function gfFind(map, a) {
+  if (!map || !a) return ''
+  const names = []
+  for (const x of [a.name, a.name_ja, a.mcanon, a.name_en].concat(Array.isArray(a.alias) ? a.alias : [])) {
+    const t = String(x || '').trim(); if (t && !names.includes(t)) names.push(t)
+  }
+  for (const nm of names) for (const ext of ['.jpg', '.png']) { const u = map[nm + ext]; if (u) return u }
+  return ''
+}
+async function gfFetchImg(u) {
+  for (let i = 0; i < 2; i++) {
+    try {
+      /* 单张头像 ~90KB，NAS 出口只有 ~10KB/s：单张要 ~10s，并发多要 20~30s，超时给足 45s */
+      const r = await fetch(u, { signal: AbortSignal.timeout(45000) })
+      if (r.ok) {
+        const b = Buffer.from(await r.arrayBuffer())
+        if (b.length > 2048 && ((b[0] === 0xFF && b[1] === 0xD8) || (b[0] === 0x89 && b[1] === 0x50))) return b
+      }
+    } catch (_) {}
+  }
+  return null
+}
+const GF_BACKFILL_LIMIT = 50   // NAS→jsDelivr 带宽很窄（单张 ~10s），每轮只补 50 张，多轮慢慢补齐
+let GF_BACKFILL_RUNNING = false
+async function gfriendsBackfillOnce(trigger) {
+  if (GF_BACKFILL_RUNNING || CFG.gfriendsAvatar === false) return { ok: false, error: '进行中' }
+  GF_BACKFILL_RUNNING = true
+  const stats = GF_STATS = { at: Date.now(), trigger: String(trigger || ''), scanned: 0, hit: 0, ok: 0, fail: 0, addedIcon: 0, capped: false }
+  try {
+    const map = await gfMapLoad(false)
+    if (!map) return { ok: false, error: 'gfriends 索引不可用' }
+    let main = []; try { main = JSON.parse(fs.readFileSync(ROSTER, 'utf8')) } catch (_) {}
+    if (!Array.isArray(main)) main = []
+    const extra = readExtraRoster()
+    const actorsDir = path.join(cacheDir(), 'actors')
+    fs.mkdirSync(actorsDir, { recursive: true })
+    const todo = []
+    for (const [list, isMain] of [[main, true], [extra, false]]) {
+      for (const a of list) {
+        if (!a || !a.name || a.iconLocked) continue
+        stats.scanned++
+        const key = avaKey(a, a.mnid)
+        /* 已有头像（本地镜像 / cache）或 roster 指向的文件存在 → 不碰 */
+        if (a.icon && /^\/(actresses|cache)\//.test(a.icon)) {
+          try { if (fs.statSync(path.join(UI_ROOT, a.icon.slice(1))).isFile()) continue } catch (_) {}
+        }
+        try { if (fs.statSync(path.join(actorsDir, key + '.jpg')).isFile()) continue } catch (_) {}
+        const u = gfFind(map, a)
+        if (!u) continue
+        todo.push({ a, key, u, isMain })
+        if (todo.length >= GF_BACKFILL_LIMIT) { stats.capped = true; break }
+      }
+      if (stats.capped) break
+    }
+    stats.hit = todo.length
+    if (!todo.length) { console.log('[gfriends-backfill] %s：没有可补的缺失头像', stats.trigger); return { ok: true, stats } }
+    console.log('[gfriends-backfill] %s：匹配到 %d 个缺失头像%s，开始下载…', stats.trigger, todo.length, stats.capped ? '（本轮上限 ' + GF_BACKFILL_LIMIT + '）' : '')
+    let ptr = 0, mainCh = 0, extraCh = 0
+    const worker = async () => {
+      while (ptr < todo.length) {
+        const it = todo[ptr++]
+        const b = await gfFetchImg(it.u)
+        if (!b) { stats.fail++; continue }
+        try {
+          fs.writeFileSync(path.join(actorsDir, it.key + '.jpg'), b)
+          if (!it.a.icon) { it.a.icon = '/actresses/' + it.key + '.jpg'; stats.addedIcon++; if (it.isMain) mainCh++; else extraCh++ }
+          stats.ok++
+        } catch (_) { stats.fail++ }
+        if (stats.ok % 50 === 0) console.log('[gfriends-backfill] %s 进度 %d/%d（ok=%d fail=%d）', stats.trigger, stats.ok + stats.fail, todo.length, stats.ok, stats.fail)
+        await new Promise(s => setTimeout(s, 120))
+      }
+    }
+    await Promise.all([worker(), worker(), worker()])
+    if (mainCh) { const tmp = ROSTER + '.gf'; fs.writeFileSync(tmp, JSON.stringify(main, dropEmpty)); fs.renameSync(tmp, ROSTER) }
+    if (extraCh) writeExtraRoster(extra)
+    if (mainCh || extraCh) { AVA_ONLINE_INDEX = null; ROSTER_MERGE.key = '' }
+    console.log('[gfriends-backfill] %s 完成：下载成功 %d（写入头像 %d，新增 icon %d），失败 %d', stats.trigger, stats.ok, stats.ok, stats.addedIcon, stats.fail)
+    return { ok: true, stats }
+  } catch (e) {
+    stats.error = String((e && e.message) || e)
+    console.log('[gfriends-backfill] %s 失败：%s', stats.trigger, stats.error)
+    return { ok: false, error: stats.error }
+  } finally { GF_BACKFILL_RUNNING = false }
+}
+
 /* ---------- 女优重名合并表 actor-merge.json ----------
  * { 被合并名: 保留名 }。与 name-alias.json 同级放在项目目录，随项目一起备份；
  * 每日名册同步只覆盖 actresses.json，冲不掉这张表；也绝不改 actresses.json 本身
@@ -8407,8 +10133,10 @@ function applyActorFields(a, body) {
     fs.writeFileSync(path.join(AVA_DIR, key + '.' + ext), Buffer.from(body.iconData.split(',')[1], 'base64'))
     try { fs.mkdirSync(path.join(cacheDir(), 'actors'), { recursive: true }); fs.writeFileSync(path.join(cacheDir(), 'actors', key + '.' + ext), Buffer.from(body.iconData.split(',')[1], 'base64')) } catch (_) {}
     a.icon = '/actresses/' + key + '.' + ext
+    a.iconLocked = 1   // 用户选定/上传的头像：自动整理不再覆盖
   } else if (typeof body.iconPath === 'string' && /^\/(actresses|cache)\/[\w./-]+\.(png|jpe?g|webp)$/.test(body.iconPath)) {
     a.icon = body.iconPath
+    a.iconLocked = 1
   }
   return a.name || ''
 }
@@ -8513,6 +10241,30 @@ function googleImageUrls(q, limit) {
   }).catch(() => [])
 }
 
+/* graphis.ne.jp（MDC-NG 首选头像源）：按日文名查官方模特页（?K=<name>），
+ * 取盒子里同名模特的 prof.jpg 当头像、同目录 model.jpg 当大图（MDCx 同款口径）。 */
+async function graphisImageUrls(name) {
+  const q = String(name || '').trim()
+  if (!q) return []
+  try {
+    const r = await mnGetFollow('https://graphis.ne.jp/monthly/?K=' + encodeURIComponent(q), false)
+    if (!r || !r.body) return []
+    const out = []
+    for (const b of String(r.body).split(/<div class="gp-model-box">/).slice(1)) {
+      const nm = mnStrip((b.match(/class="name-jp"[\s\S]*?<span[^>]*>([\s\S]*?)<\/span>/) || [])[1] || '')
+      const src = (b.match(/<img[^>]+src="([^"]*\/(?:prof|model)\.jpg)"/) || [])[1] || ''
+      if (!src) continue
+      if (nm && nm !== q) continue
+      let url = src.startsWith('//') ? 'https:' + src : src.replace(/^http:\/\//, 'https://')
+      if (!out.some(x => x.url === url)) out.push({ url, label: 'graphis 官方头像' })
+      const big = url.replace(/\/prof\.jpg/i, '/model.jpg')
+      if (big !== url && !out.some(x => x.url === big)) out.push({ url: big, label: 'graphis 大图' })
+      if (out.length >= 4) break
+    }
+    return out
+  } catch (_) { return [] }
+}
+
 /* 图片字节校验：JPEG / PNG / WebP 魔数 */
 const imgExtOf = b => {
   if (!b || b.length < 3000) return ''
@@ -8558,9 +10310,34 @@ function mergedRosterJson() {
     try { ex = readExtraRoster() } catch (_) {}
     let exM = ''
     try { exM = String(fs.statSync(EXTRA_ROSTER).mtimeMs) } catch (_) {}
-    const key = st.mtimeMs + ':' + st.size + ':' + exM + ':' + ex.length
+    const tidyM = atTidyMtime()
+    const key = st.mtimeMs + ':' + st.size + ':' + exM + ':' + ex.length + ':' + tidyM
     if (ROSTER_MERGE.key === key && ROSTER_MERGE.buf) return ROSTER_MERGE.buf
-    const buf = Buffer.from(JSON.stringify(JSON.parse(fs.readFileSync(ROSTER, 'utf8')).concat(ex)))
+    const list = JSON.parse(fs.readFileSync(ROSTER, 'utf8')).concat(ex)
+    /* 演员自动整理补出来的资料/头像覆盖层（actors-tidy.json）：只补空缺，头像可覆盖 */
+    try {
+      const tidy = readTidy()
+      if (Object.keys(tidy).length) {
+        for (const a of list) {
+          if (!a || !a.name) continue
+          const t = tidy[a.name]
+          if (!t) continue
+          for (const k of Object.keys(t)) {
+            if (k === 'alias') continue
+            const v = t[k]
+            if (v == null || v === '') continue
+            if (k === 'icon') a.icon = v
+            else if (!a[k]) a[k] = v
+          }
+          if (Array.isArray(t.alias) && t.alias.length) {
+            const arr = Array.isArray(a.alias) ? a.alias.slice() : []
+            for (const x of t.alias) if (x && !arr.includes(x)) arr.push(x)
+            a.alias = arr
+          }
+        }
+      }
+    } catch (_) {}
+    const buf = Buffer.from(JSON.stringify(list))
     ROSTER_MERGE = { key, buf }
     return buf
   } catch (_) { return null }
@@ -8946,7 +10723,9 @@ const RES_TAGS = ['4K', '2K', '1080P', '720P', '480P']
 /* 云盘条目的 relVideo 前缀：gy: / 115: / 115@2: / dav: / webdav@2: / guangya@3: */
 const isNetRel = rel => /^(?:gy|dav|webdav(?:@\d+)?|guangya(?:@\d+)?|115(?:@\d+)?|online):/i.test(String(rel || ''))
 /* 与前端 mediaPath 同口径：media/ + 每段 encodeURIComponent */
-function mediaUrlOf(rel) { return 'http://127.0.0.1:' + PORT + '/media/' + String(rel).split('/').map(encodeURIComponent).join('/') }
+/* 给 ffprobe 用的本机代理 URL。?relay=1 强制服务端中转：ffmpeg 的 UA 是 Lavf/…，
+ * 115 CDN 未必认，且这里要的是「稳定读到几段字节」，不值得为省流量去赌 302。 */
+function mediaUrlOf(rel) { return 'http://127.0.0.1:' + PORT + '/media/' + String(rel).split('/').map(encodeURIComponent).join('/') + '?relay=1' }
 async function probeNetRes(rel) {
   const cache = netresCache()
   const hit = cache[rel]
@@ -9035,11 +10814,22 @@ async function resBackfillRun(via) {
  * 破解是无码的子类（无码 / 无码破解 / 无码流出），所以破解、流出同时算无码。
  * 注意 -UC = 破解 + 中文字幕（中字规则里的 [-_]U?C 也匹配 -uc）。
  * 判断范围只用「文件名尾段 + 完整路径」；文本里的标题/类别不该被当后缀（firstSeg 只取第一段）。 */
-const UNRE_CODE_PREFIX = /^(?:[\d-]{4,}|\d{6}_\d{2,3}|(?:cz|gedo|k|n|red-|se)\d{2,4}|heyzo.*|xxx-av-.*|heydouga-.*|x-art\.\d{2}\.\d{2}\.\d{2})/i
+const UNRE_CODE_PREFIX = /^(?:[\d-]{4,}|\d{6}_\d{2,3}|(?:cz|gedo|k|n|red-|se)\d{2,4}|heyzo.*|xxx-av-.*|heydouga-.*|x-art\.\d{2}\.\d{2}\.\d{2}|cwp|cwpbd|ccdv|lafbd|smbd)/i
 const RE_HACK = /(?:^|[.\-_\s])uncensored(?:$|[.\-_\s])|(?:^|[.\-_])u(?:$|[.\-_\s])|(?:^|[.\-_])uc(?:$|[.\-_\s])|umr(?:$|[.\-_\s])|破解|克破/i
 const RE_CNSUB = /[-_]U?C(?:$|[-.\s])|[^a-zA-Z]ch(?:$|-|\.)|字幕|中字|中文/i
 const RE_LEAK = /流出|leaked/i
 const RE_UNC = /uncensored|无码|無碼|無修正/i
+/* ★ 2026-12-14 用户口径：国产（含探花 / 自拍等国内自制）一律归「无码」——
+ * 国内片本来就没有马赛克这个概念，「流出」对国产只是传播途径，不该把主分类拉回「有码」。
+ * 判据同样只看厂牌 / 目录名（片商名：麻豆、天美、果冻、星空、精东…），不看文件名里的杂词。 */
+const RE_CN_DOM = /(?:^|[/\\])(?:国产|國產|探花|自拍|偷拍)(?:[/\\]|$)|国产|國產|麻豆|蜜桃|天美|果冻|果凍|星空|精东|精東|探花|自拍|偷拍/i
+const isCnDom = s => RE_CN_DOM.test(String(s || ''))
+/* LTX（AI 模型马赛克还原，比传统无码破解还原度更高）——照抄 mdc-ng v1.42.4 的 is_ltx 属性：
+ * 默认识别词是后缀 -LTX / 前缀 LTX（前端 schema: is_ltx.default("-LTX")）。
+ * 按本机约定：LTX 是【独立标签】，与 破解/流出/中字 并列显示，不改变有码/无码的基础归类
+ * （番号本体保留真实有码番号，就按有码显示，另打 LTX 标签）。边界用 [-_. 空白] 或中文括号/文字，
+ * 覆盖 START-290-LTX / SNOS-473-LTX-UC高清 / [LTX模型破解] / LTX-UC。 */
+const RE_LTX = /(?:^|[-_.\s\[【(（])LTX(?=$|[-_.\s一-龥\]】)）])/i
 /* text  = 文件名 / 相对路径（后缀类规则只认它）
  * extra = 标题、类别等附加文本（只参与「关键词」类判断，不参与后缀判断）
  * 后缀类规则（-U/-C/UMR/ch）必须只看文件名，否则标题里的普通词会被当后缀。 */
@@ -9060,9 +10850,22 @@ function videoTagsOf(text, w, h, extra) {
   const segClean = stripNameJunk(segName) || segName
   const hack = RE_HACK.test(segClean) || /破解|克破/.test(all)
   const leak = RE_LEAK.test(segClean) || /流出/.test(all)
-  const unc = RE_UNC.test(all) || UNRE_CODE_PREFIX.test(segClean) || RE_UNC_SITE.test(segClean) || hack || leak
+  const ltx = RE_LTX.test(segClean) || RE_LTX.test(all)   // LTX 独立属性（mdc-ng is_ltx），不归入无码
+  /* ★ 2026-12-14 用户口径纠正：破解 / 流出【严格不算无码】—— 它们是有码片被破解（去码）/ 泄漏出来的，
+   * 番号本体仍是有码厂牌，只是版本不同。所以：
+   *   ① 无码厂牌番号（CWP/HEYZO/CARIB/日期式番号…）→ 无码（厂牌判断最可靠）
+   *   ② 破解 / 流出 → 有码（只打「破解」「流出」徽章，不改主分类）
+   *   ③ 其余看明确的「无码/無碼/無修正」关键词
+   * 旧代码 `|| hack || leak` 把破解/流出也当无码（mdc-ng 的 mosaic 子类思路），导致无码页混进
+   * 上千部有码片的破解版；用户明确否定，已改为厂牌优先 + 破解流出否决赛。 */
+  /* ★ 2026-12-14 用户口径定稿：无码只看厂牌，不看路径（详见 isUncBrand 的注释）。
+   * 这里只喂「文件名尾段 segClean」+「标题/类别 all」，一个路径段都不传。
+   * 破解 / 流出不再作否决：它们是有码片的去码版，番号本体就是有码厂牌，
+   * 按厂牌自然会归有码；旧代码的 `!hack && !leak` 反而会误伤「无码厂 + 文件名带流出」。 */
+  const unc = isUncBrand(segClean, '', all, [])
   const tags = []
   tags.push(unc ? '无码' : '有码')
+  if (ltx) tags.push('LTX')                                // 独立标签，与 破解/流出 并列，不改有码/无码
   if (hack) tags.push('破解')
   if (leak) tags.push('流出')
   if (RE_CNSUB.test(segClean) || /中字|中文字幕|字幕|简体|簡體|繁體|繁体/.test(all)) tags.push('中字')
@@ -9076,7 +10879,51 @@ function videoTagsOf(text, w, h, extra) {
 
 /* 本地媒体库条目 ← 缓存里的刮削元数据：文本字段以缓存为准（刮削/换源/手动编辑的结果必须能显示，
  * 否则本地 NFO 的旧值会一直压住新数据），缓存没有的字段回落本地 NFO 值；海报/主图仍本地优先。 */
+/* MDCX / MDC-NG 无番号成品标题（2026-12-16）：
+ * 用户片库里 `刮削完毕/` 下那批无番号条目，是 MDCX/MDC-NG 已经刮好、按成品文件名落盘的
+ * （国产/探花用中文标题命名，欧美用 Name.YY.MM.DD，未知演员用「未知演员」）。MDCX 的策略就是
+ * 无番号内容不生成 code、文件名即片名、归入无码/国产柜，trailer 单独保留不当正片。
+ * javpaco 以前用 meta.title(仅 NFO) 判 pending，115 又没有 nfo，于是这批成品全被误判「识别失败」。
+ * 这里照抄 MDCX 口径：无 code + 非 trailer + 文件名是有意义的成品标题 → 采用文件名当标题并移出 pending。
+ * 纯数字 ID 串(15304439 等)没有可读标题，仍留待用户手填；trailer 按用户要求排除。 */
+function isTrailerRel(rel) { return /(?:\/|^)(?:trailers?|预告|preview)\//i.test(String(rel || '')) || /(^|[._-])trailer(?![a-z])/i.test(String(rel || '')) }
+function isScrapedNoCodeTitle(it) {
+  if (!it || it.code || String(it.code).trim()) return false
+  const rel = String(it.relVideo || '')
+  if (isTrailerRel(rel)) return false
+  /* 用文件名(basename)判定，不用 it.title —— 扫描时 title 已把欧美 Name.YY.MM.DD 的点换成空格，
+   * 而文件名保留 MDCX/MDC-NG 原始成品名。 */
+  let base = rel.split(/[\\\/]/).pop() || ''
+  base = base.replace(/\.[a-z0-9]+$/i, '')                                              // 去扩展名
+    .replace(/[-_. ]?(?:1080p?|720p?|2160p?|4320p?|8k|4k|2k|60fps|hd|uncensored|无码|无修正|破解|流出|cd[1-9])$/i, '').trim()
+  if (!base || /^\d+$/.test(base)) return false                                          // 纯数字 ID：无可读标题
+  const hanRun = (base.match(/\p{Script=Han}+/gu) || []).reduce((m, s) => Math.max(m, s.length), 0)
+  if (hanRun >= 4 && !RE_KANA.test(base) && !(RE_UNC_NEG_MARK.test(base) && hanRun < 8)) return true   // 国产/探花中文标题
+  if (/^[A-Za-z][\w .()-]*\.\d{2}\.\d{2}\.\d{2}(?:[-_. ][A-Za-z0-9]{1,4})?$/i.test(base)) return true // 欧美 Name.YY.MM.DD[-C/-8K]
+  return false
+}
 function enrichFromCache(it) {
+  /* MDCX / MDC-NG 无番号成品兜底：文件名即刮削成果标题，采用并移出「识别失败待处理」。
+   * 放在在线/番号库兜底之前，纯文本兜底不伪造演员/封面，也不标记 scrapeFields。 */
+  if (it && it.pending && isScrapedNoCodeTitle(it)) {
+    /* 标题取文件名的可读形式：欧美 Name.YY.MM.DD 还原点号、去画质后缀；中文标题原样。 */
+    let _nt = String(it.relVideo || '').split(/[\\\/]/).pop() || String(it.title || '')
+    _nt = _nt.replace(/\.[a-z0-9]+$/i, '').replace(/[-_. ]?(?:1080p?|720p?|2160p?|4k|2k|60fps|hd)$/i, '').trim()
+    it.scrapeTitle = it.scrapeTitle || _nt
+    it.scrapeSource = it.scrapeSource || 'MDCX成品(文件名)'
+    it.pending = false
+  }
+  /* MDCX 离线番号库兜底（2026-12-16）：番号能解析、但既没有 NFO 标题、也没有在线刮削结果时，
+   * 用 MDCX 的本地「番号→中文标题」库补上标题并移出识别失败。在线刮到的元数据优先级更高——
+   * 下面 m.scraped / m.title 的赋值会覆盖这里的兜底值。只补文本标题，不伪造封面/演员等字段。 */
+  if (it && it.pending && it.code && !it.scrapeTitle) {
+    const _mt = mdcxTitleMap()[norm(it.code)]
+    if (_mt) {
+      it.scrapeTitle = _mt
+      it.scrapeSource = it.scrapeSource || 'MDCX本地库'
+      it.pending = false   // 有中文标题了 → 移出「识别失败待处理」
+    }
+  }
   const m = readMovieCache(it.code)
   if (!m) return it
   const filled = (a, b) => (a !== undefined && a !== null && String(a).trim() !== '') ? a : (b || '')
@@ -9107,45 +10954,193 @@ function enrichFromCache(it) {
    * 前端展示优先 web*，没有缓存图才回退 rel*（详情页「本地数据」面板仍用 rel* 原始路径）。 */
   if (im.poster) it.webPoster = withVer(im.poster, m)
   if (im.fanart) it.webFanart = withVer(im.fanart, m)
-  if ((im.samples || []).length) it.webSamples = im.samples.map(u => withVer(u, m))
+  /* 2026-12-14：samples 为空时也要清空 webSamples —— 否则清掉错剧照/重刮后本片无剧照时，
+   * data.json 里残留旧的 webSamples 路径 → 前端展示裂图（指向已删的图片）。 */
+  it.webSamples = (im.samples || []).length ? im.samples.map(u => withVer(u, m)) : []
+  return it
+}
+/* ★ 主分类（有码 / 无码）唯一口径 —— 扫描入库、刮削完成回填、同番号合并、在线资料卡都调它，
+ * 避免「同一部片在不同入口被判成不同分类」。优先级：
+ *   ① 国产（国产/探花/自拍 目录或麻豆/天美/果冻/精东… 厂牌）→ 无码（国内片没有马赛克概念）
+ *   ② 破解 / 流出 → 有码（有码片被去码 / 泄漏，只打徽章不改主分类）
+ *   ③ 无码厂牌番号 / 精确 /无码/ 目录段 / 已有「无码」标签 → 无码
+ *   ④ 其余 → 有码
+ * 原地修改 it.tags 并返回 it；保留分辨率/中字等其余标签与顺序。 */
+function normMainTag(it) {
+  const t = Array.isArray(it.tags) ? it.tags.slice() : []
+  if (!t.length) return it
+  /* ★ 2026-12-14 用户口径定稿：无码只看厂牌，不看路径（唯一判据 isUncBrand，连 rel 都不传）。
+   * 旧实现把 `…/无码/…` 当证据，实测造成两类错判：
+   *   · MIDA-454（ムーディーズ，有码）躺在无码柜里 → 被判无码（用户反馈的就是这个）；
+   *   · FC2 那整柜 576 部（FC2-PPV 素人，实为无码）在 /FC2/ 下 → 437 部被判成有码。
+   * 书架位置是「人放的」，厂牌是「片自带的」—— 分类只能信后者。 */
+  /* ★ 2026-12-15 拆分：无码专页 = 无码厂牌/国产；普通库「无码」分类 = 非无码厂牌 + 带无码标签。
+   * 主标签（无码/有码）要保留「带无码标签」这一层，否则普通库里这些片会被刷成有码、筛选不到。 */
+  const brandUnc = isUncBrandOnly(it.code, it.studio) || isUncDomestic(it.code, it.scrapeTitle || it.title)
+  const tagUnc = t.includes('无码') || isMetaUnc(it.scrapeTitle || it.title, it.genres)
+  it.tags = [(brandUnc || tagUnc) ? '无码' : '有码'].concat(t.filter(x => x !== '有码' && x !== '无码'))
+  return it
+}
+/* 刮削完成后重算主分类：新刮到的 無修正 / 無码 厂牌信息只有在重算后才会生效，
+ * 否则「先扫进库（有码）→ 后刮到元数据（無修正）」的片子会一直留在有码页，直到下次整库重扫。 */
+function refreshTagsAfterScrape(it) {
+  const old = Array.isArray(it.tags) ? it.tags : []
+  const resTag = old.find(t => /^(480P|720P|1080P|4K)$/.test(t)) || ''
+  const nt = videoTagsOf(baseOf(it.relVideo || it.code || '') + ' ' + (it.title || '') + ' ' + (it.genres || []).join(' '), 0, 0)
+  if (resTag && !nt.some(x => /^(480P|720P|1080P|4K)$/.test(x))) nt.push(resTag)   // 分辨率只认探测/原值，别被清掉
+  /* 手工加过的自定义标签不能被重算冲掉：只重建受管标签，其余原样追加 */
+  const MANAGED = new Set(['有码', '无码', '破解', '流出', '中字', 'LTX', '480P', '720P', '1080P', '4K'])
+  for (const t of old) if (!MANAGED.has(t) && !nt.includes(t)) nt.push(t)
+  it.tags = nt
+  normMainTag(it)
   return it
 }
 /* 刮削完成后把结果并回内存里的条目，免整库重扫 */
 function patchDataItem(code) {
   if (!DATA || !DATA.items) return
   const it = DATA.items.find(x => bare(x.code) === bare(code))
-  if (it) { enrichFromCache(it); DATA_REV++ }
+  if (it) { enrichFromCache(it); try { refreshTagsAfterScrape(it) } catch (_) {}; DATA_REV++ }
+}
+
+/* ---------- 番号检索写法变体（2026-12-14）
+ * 用户片库里有大量不带分隔符的番号（REBDB446 / VRKM748 / MIDE123），而 sukebei / JavDB
+ * 的搜索与标题都按带连字符的标准写法（REBDB-446）索引。旧实现直接拿裸 code 去搜，
+ * 结果搜不到磁力。这里生成「原样 + 标准连字符写法」多个 term，依次尝试，命中即止。 */
+function codeSearchTerms(code) {
+  const raw = String(code || '').trim()
+  const out = []
+  const add = x => { x = String(x || '').trim(); if (x && !out.includes(x)) out.push(x) }
+  add(raw)
+  const m = raw.match(/^([A-Za-z]{2,10})(\d{2,7})(-U|-CD\d+)?$/i)
+  if (m) add(m[1].toUpperCase() + '-' + m[2] + (m[3] || ''))
+  // 下划线 / 空格分隔也归一成连字符写法补一枪
+  const m2 = raw.match(/^([A-Za-z]{2,10})[_\s]+(\d{2,7})(.*)$/)
+  if (m2) add(m2[1].toUpperCase() + '-' + m2[2] + (m2[3] || ''))
+  return out
+}
+/* 解析 sukebei RSS：只保留标题里含本番号（忽略分隔符）的条目 */
+function parseSbRss(rss, code) {
+  const magnets = []
+  const cb = bare(code)
+  for (const m of String(rss || '').matchAll(/<item>([\s\S]*?)<\/item>/g)) {
+    const blk = m[1]
+    const pick = tag => { const r = blk.match(new RegExp('<(?:nyaa:)?' + tag + '(?:\\s[^>]*)?>([\\s\\S]*?)<\\/(?:nyaa:)?' + tag + '>', 'i')); return r ? r[1].trim() : '' }
+    const title = mnDec(pick('title'))
+    const hash = pick('infoHash').toLowerCase()
+    if (!hash || !title) continue
+    if (!bare(title).includes(cb)) continue
+    let date = pick('pubDate')
+    try { date = date ? new Date(date).toISOString().slice(0, 10) : '' } catch (_) { date = '' }
+    magnets.push({
+      title, hash, size: pick('size'), date,
+      seeders: parseInt(pick('seeders'), 10) || 0,
+      leechers: parseInt(pick('leechers'), 10) || 0,
+      magnet: sbMagnet(hash, title)
+    })
+  }
+  magnets.sort((a, b) => (b.seeders || 0) - (a.seeders || 0))
+  return magnets
+}
+/* ---------- JavDB 网页版磁力兜底（2026-12-14）
+ * 背景：线上 App API（apidd.*）需要账号 JWT（已过期），sukebei 在部分网络又连不上；
+ * 而 javdb.com 网页版直连可达、搜索结果与影片页磁力无需登录就能看到。
+ * 流程：搜索（原番号 + 连字符写法）→ 取标题匹配的影片 /v/<id> → 解析页面里的 magnet 链接。 */
+async function jdbWebHtml(url) {
+  try {
+    const r = await fetch(url, {
+      signal: AbortSignal.timeout(18000),
+      headers: {
+        'user-agent': WEB_UA, accept: 'text/html,application/xhtml+xml',
+        'accept-language': 'zh-TW,zh;q=0.9,ja;q=0.8'
+      }
+    })
+    if (!r.ok) return ''
+    return await r.text()
+  } catch (_) { return '' }
+}
+async function jdbWebMagnets(code) {
+  const out = []
+  const cb = bare(code)
+  let vid = ''
+  for (const term of codeSearchTerms(code)) {
+    const html = await jdbWebHtml('https://javdb.com/search?q=' + encodeURIComponent(term) + '&f=all')
+    if (!html) continue
+    /* 搜索结果块：<a href="/v/ID" class="box" title="..."> ... <div class="video-title"><strong>番号</strong> ... */
+    const items = []
+    for (const m of html.matchAll(/<a\s+href="\/v\/([A-Za-z0-9]+)"\s+class="box"[\s\S]{0,1200}?<div class="video-title">([\s\S]*?)<\/div>/g)) {
+      const title = mnStrip(m[2].replace(/<[^>]+>/g, ' ')) || ''
+      items.push({ id: m[1], title })
+    }
+    if (!items.length) {
+      for (const m of html.matchAll(/href="\/v\/([A-Za-z0-9]+)"/g)) { if (!items.some(x => x.id === m[1])) items.push({ id: m[1], title: '' }) }
+    }
+    const hit = items.find(x => x.title && bare(x.title).includes(cb)) || (items.length === 1 ? items[0] : null)
+    if (hit) { vid = hit.id; break }
+    if (!vid && items.length) { try { vid = items[0].id; break } catch (_) {} }
+  }
+  if (!vid) return out
+  const page = await jdbWebHtml('https://javdb.com/v/' + vid)
+  if (!page) return out
+  /* 页面标题确认确实是本番号（防搜索结果第一条是别的片） */
+  const pt = (page.match(/<title>([\s\S]*?)<\/title>/i) || [])[1] || ''
+  if (pt && !bare(mnStrip(pt)).includes(cb)) return out
+  const seen = new Set()
+  /* 磁力块（新模板）：<a ... data-type="magnet" data-size="1392" data-date="20200515"> ... <a href="magnet:?...&dn=..."> */
+  const blocks = page.split(/data-type="magnet"/).slice(1)
+  const pushM = (magnetRaw, sizeStr, dateStr) => {
+    const magnet = mnDec(String(magnetRaw || '').replace(/&amp;/g, '&')).trim()
+    if (!/^magnet:/i.test(magnet)) return
+    const hash = (magnet.match(/btih:([a-f0-9]{32,40})/i) || [])[1] || ''
+    const hk = (hash || magnet).toLowerCase()
+    if (seen.has(hk)) return
+    seen.add(hk)
+    const dnM = magnet.match(/[?&]dn=([^&]*)/i)
+    let title = ''
+    try { title = dnM ? decodeURIComponent(dnM[1].replace(/\+/g, ' ')) : '' } catch (_) { title = dnM ? dnM[1] : '' }
+    if (!title) title = code + ' magnet'
+    out.push({
+      title, hash, size: sizeStr, date: dateStr, seeders: 0, leechers: 0,
+      magnet: hash ? ('magnet:?xt=urn:btih:' + hash + '&dn=' + encodeURIComponent(title)) : magnet,
+      source: 'javdb', type: 'magnet'
+    })
+  }
+  for (const blk of blocks) {
+    const seg = blk.slice(0, 2400)
+    const mm = seg.match(/href="(magnet:[^"]+)"/i)
+    if (!mm) continue
+    const szMB = (blk.match(/^[^>]*data-size="(\d+)"/) || [])[1]
+    const dt = (blk.match(/^[^>]*data-date="(\d{4})(\d{2})(\d{2})"/) || [])
+    pushM(mm[1], szMB ? fmtMB(Number(szMB)) : '', dt.length ? (dt[1] + '-' + dt[2] + '-' + dt[3]) : '')
+  }
+  /* 兜底：没有 data-type 标记时，直接扫页面里所有 magnet 链接（评论区 / 旧模板） */
+  if (!out.length) {
+    for (const mm of page.matchAll(/href="(magnet:[^"]+)"/gi)) pushM(mm[1], '', '')
+  }
+  return out
 }
 async function movieDetail(code, refresh) {
   const item = allItems().find(it => bare(it.code) === bare(code))
-  let meta = refresh ? null : readMovieCache(code)
+  const _oldMeta = readMovieCache(code)
+  /* 旧缓存里磁力为空（例如历史上用裸番号搜 sukebei 没搜到）→ 12 小时后允许重抓一次，不能一空永空 */
+  const _emptyStale = !!(_oldMeta && !((_oldMeta.magnets || []).length) &&
+    !(Date.parse(_oldMeta.fetchedAt || 0) > Date.now() - 12 * 3600 * 1000))
+  let meta = (refresh || _emptyStale) ? null : _oldMeta
   if (!meta) {
-    const rss = await mnFetch(SB_BASE + '?page=rss&q=' + encodeURIComponent(code))
+    const terms = codeSearchTerms(code)
+    let rss = ''
+    let magnets = []
+    for (const term of terms) {
+      const r = await mnFetch(SB_BASE + '?page=rss&q=' + encodeURIComponent(term))
+      if (r) { rss = r; magnets = parseSbRss(r, code); if (magnets.length) break }
+    }
     if (rss) {
-      const magnets = []
-      for (const m of rss.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
-        const blk = m[1]
-        const pick = tag => { const r = blk.match(new RegExp('<(?:nyaa:)?' + tag + '(?:\\s[^>]*)?>([\\s\\S]*?)<\\/(?:nyaa:)?' + tag + '>', 'i')); return r ? r[1].trim() : '' }
-        const title = mnDec(pick('title'))
-        const hash = pick('infoHash').toLowerCase()
-        if (!hash || !title) continue
-        if (!bare(title).includes(bare(code))) continue   // 只留标题含本番号的种子
-        let date = pick('pubDate')
-        try { date = date ? new Date(date).toISOString().slice(0, 10) : '' } catch (_) { date = '' }
-        magnets.push({
-          title, hash, size: pick('size'), date,
-          seeders: parseInt(pick('seeders'), 10) || 0,
-          leechers: parseInt(pick('leechers'), 10) || 0,
-          magnet: sbMagnet(hash, title)
-        })
-      }
-      magnets.sort((a, b) => (b.seeders || 0) - (a.seeders || 0))
       // 与已有缓存合并（旧缓存里可能有刮削元数据 fields/images，不能被纯磁力结果覆盖掉）
       const oldCache = readMovieCache(code) || {}
+      const prevMags = oldCache.magnets || []
       meta = Object.assign({}, oldCache, {
         code, fetchedAt: new Date().toISOString(),
         source: oldCache.scraped ? oldCache.source : 'sukebei.nyaa',
-        magnets: magnets.length ? magnets : (oldCache.magnets || [])
+        magnets: magnets.length ? magnets : prevMags
       })
       try {
         writeMovieCacheFile(code, meta)
@@ -9155,6 +11150,31 @@ async function movieDetail(code, refresh) {
       if (!meta) return { ok: false, error: '无法访问 sukebei.nyaa（检查网络或设置页代理），且该影片没有离线数据' }
     }
   }
+  /* 2026-12-14：sukebei / App API 都拿不到时，用 JavDB 网页版兜底（搜索 + 影片页 magnet，直连可达） */
+  try {
+    const hasMag = (meta.magnets || []).some(m => m && /^magnet:/i.test(String(m.magnet || '')))
+    if (!hasMag || refresh) {
+      const wm = await jdbWebMagnets(code)
+      if (wm.length) {
+        meta.magnets = meta.magnets || []
+        const have = new Set(meta.magnets.map(m => String((m && m.hash) || '').toLowerCase()).filter(Boolean))
+        const haveM = new Set(meta.magnets.map(m => String((m && m.magnet) || '').toLowerCase()).filter(Boolean))
+        let added = 0
+        for (const x of wm) {
+          const hk = String(x.hash || '').toLowerCase()
+          if ((hk && have.has(hk)) || haveM.has(String(x.magnet || '').toLowerCase())) continue
+          meta.magnets.push(x)
+          if (hk) have.add(hk)
+          haveM.add(String(x.magnet || '').toLowerCase())
+          added++
+        }
+        if (added && !/javdb/.test(String(meta.source || ''))) meta.source = (meta.source ? meta.source + ' + ' : '') + 'javdb'
+        if (added) { try { writeMovieCacheFile(code, meta) } catch (_) {} }
+      }
+      // 清掉「刚试过但没结果」的空磁力缓存时间，避免每次打开都重试同一部
+      if (!((meta.magnets || []).length)) { meta.fetchedAt = new Date().toISOString(); try { writeMovieCacheFile(code, meta) } catch (_) {} }
+    }
+  } catch (_) {}
   /* P0（2026-10-04）：本地缓存 → sukebei → JavDB 评论区 三级回退。
    * 合入评论区挖出的 magnet:/ed2k: 链接；已抓过（meta 里已有 javdb-comment）则不重复请求，
    * 仅在 refresh 或首次才向 JavDB 评论 API 取一次。 */
@@ -9471,8 +11491,10 @@ function scFailDigest(tried) {
   for (const t of bad) {
     const r = String(t.reason || '')
     if (/超时|timed? ?out|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|EAI_AGAIN|socket hang up|未响应|网络|proxy|代理/i.test(r)) cat.net++
+    /* 「页面里没有这个番号」的通用说明里曾带「被反爬挡了」字样，必须先判 miss，
+     * 否则会被下面 block 的 /反爬/ 误吞（HONNAMATV 实测 11 个站全被算成拦截）。 */
+    else if (/页面里没有这个番号|没有这个番号|未收录|不含该番号|搜不到|线上搜不到|not found|404/i.test(r)) cat.miss++
     else if (/403|429|407|反爬|cloudflare|captcha|验证码|forbidden|too many requests/i.test(r)) cat.block++
-    else if (/没有这个番号|未收录|不含该番号|搜不到|not found|404|页面里没有/i.test(r)) cat.miss++
     else cat.other++
   }
   const parts = []
@@ -9609,6 +11631,44 @@ function scOnce(url, opts = {}) {
     }).catch(e => finErr(e))
   })
 }
+/* ---------- TLS 指纹伪装 fetch（照抄 MDCX 的 curl_cffi 网络层）----------
+ * Node 的 https.request 用 OpenSSL 默认 JA3 指纹，javdb / mgstage 等成人站 WAF 会直接 403。
+ * 实测同 URL/UA/出口：系统 curl(OpenSSL)=403，curl_cffi chrome110/safari17=200 ——
+ * MDCX 正是靠 Python + curl_cffi 0.6.0b9(内嵌 curl-impersonate) 伪造浏览器 TLS/JA3 突破。
+ * javpaco 本体是 Alpine/musl + Node，跑不了 glibc 的 curl_cffi .so，故把这一层做成宿主
+ * systemd 服务 tlsfetch(0.0.0.0:8791)，这里在本地 403 时回退调它。
+ * 升级/换指纹只需改宿主 /home/Xy624202641/tlsfetch.py，不动 javpaco 容器。 */
+const TLSFETCH_BASE = process.env.JAVPACO_TLSFETCH || 'http://192.168.1.5:8791'
+let _tlsFailUntil = 0, _tlsFailStreak = 0
+function tlsFetchReady() {
+  if (process.env.JAVPACO_TLSFETCH === '0' || process.env.JAVPACO_TLSFETCH === 'off') return false
+  return Date.now() >= _tlsFailUntil
+}
+async function tlsFetchOnce(url, opts = {}) {
+  const deadline = Number(opts.deadline) || 30000
+  const payload = {
+    url: String(url), method: opts.method || 'GET', headers: opts.hdrs || {},
+    body: opts.body || null, timeout: Math.max(5, Math.round(deadline / 1000)),
+    allow_redirects: false   // 302 / 年龄门交给 scFetch 现有逻辑统一处理
+  }
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(), deadline + 6000)
+  try {
+    const r = await fetch(TLSFETCH_BASE + '/fetch', {
+      method: 'POST', signal: ac.signal,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload)
+    })
+    const j = await r.json()
+    if (!j || !j.ok) throw new Error((j && j.error) || 'tlsfetch http ' + r.status)
+    _tlsFailStreak = 0
+    return { status: j.status, headers: j.headers || {}, buf: Buffer.from(j.body || '', 'base64'), url: j.url || url }
+  } catch (e) {
+    if (++_tlsFailStreak >= 5) { _tlsFailUntil = Date.now() + 60000; _tlsFailStreak = 0 }
+    throw e
+  } finally { clearTimeout(timer) }
+}
+
 async function scFetch(url, opts = {}) {
   let cur = String(url)
   const post = opts.method === 'POST' && opts.body
@@ -9642,6 +11702,21 @@ async function scFetch(url, opts = {}) {
         alt = wentProxy ? { _pOverride: '' } : (pv ? { _forceProxy: pv } : null)
       } catch (_) {}
       if (alt) { try { rs = await tryOnce(alt) } catch (e) { mnFetch.lastErr = e.message } }
+    }
+    /* TLS 指纹兜底(MDCX 网络层)：Node/OpenSSL 指纹被 WAF 挡成 403/412，或两条通道都失败时，
+     * 走宿主 curl_cffi(curl-impersonate) 用 Chrome/Safari 指纹重试。图片走常规通道即可(图床一般不拦)，
+     * 只对 HTML 页兜底，避免 base64 传大图。_noTls 可让个别内部请求显式跳过。 */
+    if (!opts._noTls && !opts.bin && !opts.img && tlsFetchReady() &&
+        (!rs || rs.status === 403 || rs.status === 412)) {
+      if (opts._dead && opts._dead()) throw new Error('任务已中止')
+      try {
+        const t = await tlsFetchOnce(cur, {
+          method: opts.method, hdrs: opts.hdrs, body: opts.body,
+          deadline: Math.min(Number(opts.deadline) || 30000, Number(opts.totalMs) || 120000)
+        })
+        if (t && t.status !== 403 && t.status !== 412) rs = t
+        else if (t) mnFetch.lastErr = 'TLS指纹也被拦(http ' + t.status + ')'
+      } catch (e) { mnFetch.lastErr = 'TLS兜底失败：' + (e.message || e) }
     }
     if (!rs) throw new Error('网络请求失败' + (mnFetch.lastErr ? '：' + mnFetch.lastErr : ''))
     if ([301, 302, 303, 307, 308].includes(rs.status) && rs.headers.location) {
@@ -9876,6 +11951,86 @@ function scDmmRows(html) {
   }
   return out
 }
+/* ================= 演员清洗（2026-12-14） =================
+ * 起因（全库审计结果）：线上 4,561 部已刮条目里，
+ *   · 1,168 部的演员名里混着男优 —— javdb 45/100、jav321 632 部。例：ABF-292 存成了
+ *     「鮫島 / 小田切ジュン / イセドン内村 / 貞松大輔 / マッスル澤野 / ウルフ田中 / 三佳詩」，
+ *     前六个是男优。前端会把它们当女优展示，还能点进女优页。
+ *   · 37 部的演员就是一个冒号 ":"（dmm 的「出演者」解析把标签后的标点当成了名字）。
+ *   · 站点写异体字/别名（三上悠亞 / 花沢ひまり / 安倍亜沙美 / 佐藤ののか），名册里是另一种写法
+ *     → 关不上女优头像与作品页。
+ * 做法：拿 actresses.json（25,422 人）做归一，只做**不会改错人**的三件事：
+ *   ① 去标点空格，长度 2~24 才算名字（"："、单个数字、纯符号直接丢）
+ *   ② 「主名（别名）」拆开取主名 —— 站点把艺名写在括号里，主名才是这部片挂的名字
+ *   ③ 异体字/繁简归一（三上悠亞 → 三上悠亜）：只在名册精确匹配失败后兜底
+ *   ④ 男优黑名单直接丢 —— 这些名字永远不会是女优
+ * ⚠ 故意**不做**「别名 → 名册主名」的改写：minnano 名册的 alias 里混着作品标题与素人艺名
+ *   （实测 椎名優 被记成 向井杏 的别名、中村ひかる 被记成 桐谷美羽），照它改会把对的改成错的
+ *   —— 干跑时 780 部里大半是这种误改写。艺名合并交给 actor-merge.json（用户手动确认）。
+ * 名册 4.1MB，懒加载 + 10 分钟缓存，绝不放在请求热路径反复 parse。 */
+const ACTOR_MALE = new Set(['黒田悠斗', '貞松大輔', '野島誠', '小田切ジュン', 'マッスル澤野', '鮫島', 'セツネヒデユキ',
+  'ウルフ田中', 'イセドン内村', '森林原人', '清水健', '吉村卓', '平田司', '松山伸也', '藍井優太', '羽田貴史', '羽田',
+  '服部義', '阿部智広', 'タツ', '市川哲也', '冴山トシキ', '武田大樹', '森田哲矢', '小宮浩信', 'タラオ', 'トニー大木',
+  'ジャイアント廣田', 'ナイアガラ翔', 'フランクフルト林', 'トイボーイ相沢', 'Qべぇ', 'およよ中野', '黒井ゆう',
+  '橋本誠吾', '吉野篤史', 'タイ', '大沢真司', '久保田裕也', 'くるみ太郎', '片山邦生', '田淵正浩', 'ピエール剣',
+  'ゴロー', 'アーミー', '平ボンド', '細田あつし', '矢野慎二', '西島雄介', 'ラヴズ', 'ニック', '井口', 'アベ'])
+/* 异体字/繁简归一：只在名册精确匹配失败后作为兜底，避免把两个不同的人折到一起 */
+const VARIANT_MAP = { '亞': '亜', '亚': '亜', '冈': '岡', '澤': '沢', '泽': '沢', '惠': '恵', '繪': '絵', '绘': '絵', '優': '優' }
+function actorVar (s) { return String(s).replace(/[亞亚冈澤泽惠繪绘]/g, c => VARIANT_MAP[c] || c) }
+let _ACTOR_IDX = { at: 0, exact: null, vari: null }
+function actorIdx () {
+  if (_ACTOR_IDX.exact && Date.now() - _ACTOR_IDX.at < 600000) return _ACTOR_IDX
+  const exact = new Map(), vari = new Map()
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(cacheDir(), 'actresses.json'), 'utf8'))
+    const arr = Array.isArray(j) ? j : (j.actresses || j.list || Object.values(j))
+    for (const a of arr) {
+      const nm = (a && (a.name || a.name_ja || a.name_zh)) || ''
+      if (!nm) continue
+      exact.set(String(nm), String(nm))
+      const vk = actorVar(nm)
+      if (!vari.has(vk)) vari.set(vk, String(nm))
+    }
+  } catch (_) {}
+  _ACTOR_IDX = { at: Date.now(), exact, vari }
+  return _ACTOR_IDX
+}
+/* 一个名字 → 名册里的同字异体写法；解不到返回 ''（调用方保留原名） */
+function actorCanon (name) {
+  const idx = actorIdx()
+  if (!idx.exact.size) return ''                       // 名册没读到，别瞎改
+  if (idx.exact.has(name)) return idx.exact.get(name)
+  const v = idx.vari.get(actorVar(name))
+  if (v) return v
+  return ''
+}
+function actorCleanOne (raw) {
+  let s = String(raw == null ? '' : raw).trim()
+  s = s.replace(/^[:\s　、,，·・/／|｜]+|[:\s　、,，·・/／|｜]+$/g, '').replace(/\s+/g, ' ')
+  if (s.length < 2 || s.length > 24) return ''
+  if (!/[ぁ-んァ-ヶ一-龥A-Za-z]/.test(s)) return ''    // 纯标点/数字不是名字
+  return s
+}
+/* 主入口：任何来源的演员数组都过一遍这个再入库 */
+function cleanActors (list) {
+  const arr = Array.isArray(list) ? list : (list ? [list] : [])
+  const out = [], seen = new Set()
+  const push = n => { if (n && !seen.has(n)) { seen.add(n); out.push(n) } }
+  for (const raw of arr) {
+    const s = actorCleanOne(raw)
+    if (!s) continue
+    /* 「主名（别名）」拆开：站点两种写法都出现过，取能对上名册的那个 */
+    const m = s.match(/^(.+?)\s*[（(]([^（()）]{1,24})[）)]\s*$/)
+    const cands = m ? [m[1].trim(), m[2].trim()] : [s]
+    let canon = ''
+    for (const c of cands) { const r = actorCanon(c); if (r) { canon = r; break } }
+    const finalName = canon || cands[0]
+    if (ACTOR_MALE.has(finalName)) continue              // 男优
+    /* MDCX 译名：日文/英文演员名 → 中文译名（照抄 mapping_actor.xml）。幂等：已译过的中文名查不到映射会原样返回。 */
+    push(mdcxLocalize(finalName, 'actor'))
+  }
+  return out
+}
 /* 详情页解析：og 标签打底 + 信息表字段（日/中/英标签），页面须包含番号才算命中 */
 function scParsePage(html, baseUrl, code) {
   const cb = bare(code).toLowerCase()
@@ -9911,8 +12066,8 @@ function scParsePage(html, baseUrl, code) {
   const date = (dateRaw.match(/\d{4}[年/.-]\d{1,2}[月/.-]\d{1,2}/) || [''])[0].replace(/[年月]/g, '-').replace(/\/|\./g, '-').replace(/-+$/, '')
   const runtime = parseInt(scPick(rows, ['収録時間', '时长', '時長', '長度', 'runtime', 'length']), 10) || 0
   const jb = scJavbusLists(html)
-  const actors = jb.stars.length ? jb.stars.slice(0, 12)
-    : scSplitList(scPick(rows, ['出演', '女優', '演员', '演員', 'actor', 'starring', 'cast'])).slice(0, 12)
+  const actors = cleanActors(jb.stars.length ? jb.stars
+    : scSplitList(scPick(rows, ['出演', '女優', '演员', '演員', 'actor', 'starring', 'cast']))).slice(0, 12)
   const genres = (jb.genres.length ? jb.genres
     : scSplitList(scPick(rows, ['ジャンル', '类别', '類別', 'genre', '标签', '標籤', 'tag']))).filter(g => g.length <= 14).slice(0, 12)
   const roles = scImageRoles(html, baseUrl, cover)
@@ -9942,7 +12097,22 @@ const MDC_UNCENSORED_PREFIX = ['CARIB', 'CARIBBEAN', '1PONDO', '10MUSUME', 'HEYZ
   'GACHI', 'MURAMURA', 'XXX-AV', 'SAMURAI', 'CATWALK', 'CYCLONE', 'LUCKY', 'REDHOT', 'SKYHIGH', 'ORIENTAL', 'CLIMAX',
   'CATCHEYE', 'FIVESTAR', 'ASIANEYES', 'GORILLA', 'LAPHORE', 'MIKADO', 'MUGEN', 'TSUBAKI', 'TRTR', 'MERCURY', 'KAMIKAZE',
   'QUEEN8', 'SASUKE', 'FANTADREAM', 'MATSU', 'PINKPUNCHER', 'ONEPIECE', 'GOLDENDRAGON', 'ARA']
-const MDC_CN_PREFIX = ['MD', 'MAD', 'MADOU', '麻豆', '果冻', '天美', '蜜桃', 'SWAG', 'TWAV', '91CM', '91PORN', 'XN', 'FALENO-CH']
+/* 2026-12-17：原 MDC_CN_PREFIX 用 startsWith 粗匹配，两个方向都出过事：
+ *   · 漏：BLX/TZ/XSJ/MM/MSD/MDHS/MDCM/MDL/FSOG…（313 条失败国产里约 120 条）被当成有码，
+ *     去撞 dmm/javbus 全灭，根本没轮到国产链（Madouqu）→ 全军覆没。
+ *   · 误伤：startsWith('MD') 把 MDVR(麻豆VR) 归成国产、startsWith('MAD') 把 MADV 归成国产。
+ * 改成「番号主体（serial_name）整词匹配」：短前缀必须精确命中，长前缀才允许 startsWith。 */
+const MDC_CN_EXACT = new Set([
+  'MD', 'MAD', 'MDX', 'MDL', 'MDS', 'MDSJ', 'MDHS', 'MDCM', 'MDSR', 'MDJ', 'MDB', 'MDM', 'MDC', 'MDUS',
+  '91CM', '91PORN', 'MADOU', 'SWAG', 'TWAV', 'XN', 'FALENO-CH',
+  'BLX', 'TZ', 'MM', 'XSJ', 'MSD', 'FSOG', 'MFK', 'MXB', 'MCY', 'MLT', 'DS', 'PME', 'PMS', 'PMC'
+])
+const MDC_CN_LONG = ['91CM', '91PORN', 'MADOU', 'MDSJ', 'MDHS', 'MDCM', 'MDSR', 'MDUS', 'FALENO-CH']
+function mdcIsCnCode(name) {
+  const base = String(name || '').split('-')[0]     // MDX-0236-02 这类多段番号：取第一段判断
+  if (MDC_CN_EXACT.has(name) || MDC_CN_EXACT.has(base)) return true
+  return MDC_CN_LONG.some(p => name.startsWith(p) || base.startsWith(p))
+}
 function mdcCategoryOf(code) {
   const raw = String(code || '').toUpperCase().trim()
   const s = MDCNG.splitNumber(raw)
@@ -9951,7 +12121,9 @@ function mdcCategoryOf(code) {
   if (/^FC2/i.test(name) || /^FC2/.test(bareN)) return 'jav_fc2'
   if (/^\d{6}[_-]\d{1,3}$/.test(raw)) return 'jav_uncensored'          // 100323_01 这类无码编号
   if (MDC_UNCENSORED_PREFIX.some(p => name.startsWith(p.replace(/[^A-Z0-9]/g, '')))) return 'jav_uncensored'
-  if (MDC_CN_PREFIX.some(p => name.startsWith(p))) return 'cn'
+  /* Hey動画系：本生素人TV（HONNAMATV-xxx）/ provider 号（4083-xxx）走无码链 */
+  if (/^(?:HONNAMATV|HEYDOUGA|4083)$/.test(name)) return 'jav_uncensored'
+  if (mdcIsCnCode(name)) return 'cn'
   if (/^[A-Z]+\.\d{2}\.\d{2}$/.test(raw) || /^(EP|S)\d+$/i.test(name)) return 'ea'
   const sn = String(s.serial_number || '')
   for (const k of MDC_AMATEUR_KEYWORDS) {
@@ -9964,18 +12136,22 @@ function mdcCategoryOf(code) {
 function scMdcToParsed(f, usedUrl) {
   const arr = v => Array.isArray(v) ? v.filter(Boolean) : (v ? [v] : [])
   const first = v => arr(v)[0] || ''
-  const poster = arr(f.Poster).concat(arr(f.Cover))
-  const fanart = arr(f.Cover).concat(arr(f.Poster))
+  /* 有些规则（如 Javbus）图片 xpath 抓到的是相对路径 /imgs/cover/xxx.jpg，mdc-ng 的 is_url
+   * 只做标记不拼绝对地址 → 下载时 new URL 失败。统一按详情页 URL 补全（绝对 URL 原样放行）。 */
+  const abs = u => { if (!u || /^https?:\/\//i.test(u)) return u; try { return new URL(u, usedUrl || 'https://javbus.com/').href } catch (_) { return u } }
+  const imgarr = v => arr(v).map(abs)
+  const poster = imgarr(f.Poster).concat(imgarr(f.Cover))
+  const fanart = imgarr(f.Cover).concat(imgarr(f.Poster))
   return {
     title: first(f.Title) || first(f.OriginalTitle),
     plot: first(f.Outline),
-    actors: (arr(f.Actors).length ? arr(f.Actors) : arr(f.OriginalActors)).slice(0, 12),
+    actors: cleanActors(arr(f.Actors).length ? arr(f.Actors) : arr(f.OriginalActors)).slice(0, 12),
     genres: arr(f.Tags).filter(g => g.length <= 30).slice(0, 12),
     studio: first(f.Studio), publisher: first(f.Publisher), series: first(f.Series), director: first(f.Director),
     date: first(f.Release), runtime: parseInt(first(f.Runtime), 10) || 0,
     posterCands: poster.slice(0, 8), fanartCands: fanart.slice(0, 8),
-    samples: arr(f.ExtraFanart).slice(0, 12),
-    cover: first(f.Cover),
+    samples: imgarr(f.ExtraFanart).slice(0, 12),
+    cover: abs(first(f.Cover)),
     score: first(f.UserRating),
     mdcNumber: first(f.Number) || first(f.PublishNumber) || first(f.PublishNumberDVD) || '',
     usedUrl, via: 'mdc-ng'
@@ -9996,6 +12172,10 @@ async function scMdcCandidate(code, c, rule, S = SCRAPE) {
       if (o.cookie) hdrs.cookie = o.cookie
       else if (c.cookies) hdrs.cookie = c.cookies
       if (c.ua) hdrs['user-agent'] = c.ua
+      /* javbus 按 Accept-Language 首语言决定年龄门：ja/en 开头强制 302 到 driver-verify，
+       * zh 开头直接放行。规则可用 settings.accept_language 覆盖默认（默认 ja 优先）。 */
+      const ruleAL = (rule.settings || {}).accept_language
+      if (ruleAL) hdrs['accept-language'] = String(ruleAL)
       if (o.post && o.body) {
         const r = await scFetch(url, { hdrs, method: 'POST', body: o.body, raw: true, _dead: dead })
         return o.wantUrl ? { body: decode(r.buf), url: r.url || url } : decode(r.buf)
@@ -10025,6 +12205,12 @@ async function scMdcCandidate(code, c, rule, S = SCRAPE) {
  * 所以 airav_io / avbase / fc2_hub / freejavbt / hbox_jp / xiao_huang_shu 这些空模板源也能进候选 */
 function scMakeCand(s, code) {
   if (DISABLED_SOURCES.has(s.id)) return null   // 该网络下恒定 403 的源，直接不进候选（覆盖所有路径含 by_fields）
+  /* 日期式无码厂（pacopacomama / 10musume）只收纯日期番号（032126-100 / 042826-01）。
+   * 若不加前缀过滤，HEYZO-3866、FC2-xxx 这类也会各撞一次它们的 JSON API 404，白白拖慢刮削。
+   * 只有 ^\d{6}[-_]\d{1,3}$ 才放行（下划线形态也覆盖，如 082926_001）。 */
+  if ((s.id === 'PacoPacomama' || s.id === 'TenMusume' || s.id === 'OnePondo') && !/^\d{6}[-_]\d{1,3}$/.test(String(code || '').trim())) return null
+  /* Hey動画规则只覆盖 provider 4083（本生素人TV / HONNAMATV）：其它番号直接跳过，不给每个无码番号白撞一次 404 */
+  if (s.id === 'heydouga' && !/^(?:HONNAMATV|4083)[-_]?\d{1,4}$/i.test(String(code || '').trim())) return null
   const rule = MDCNG.ruleFor(s.id)
   const tpl = (s.search && s.search.includes('{code}')) ? s.search : ''
   if (!tpl && !rule) return null
@@ -10057,7 +12243,29 @@ function scCandidates(code, sourceId) {
  * 字段 → MDC by_fields 键映射；actors/studio/publisher/series/director/release/runtime 无字段级配置，走全局序 */
 const SC_FIELD_MAP = { title: 'Title', plot: 'Outline', genres: 'Tags', poster: 'Poster', fanart: 'Cover', samples: 'ExtraFanart' }
 const SC_TEXT_FIELDS = ['title', 'plot', 'studio', 'publisher', 'series', 'director', 'release', 'runtime']
-function scFieldOrder(field, pri) {
+/* ---- 字段候选池（2026-12-14）----
+ * 每次从任意源抓到某个字段的值，都往 m.fieldCands[field] 追加一条 {src, v, t}；
+ * 同一来源同一值不重复（只更新时间）。刮削详情面板据此列出「所有抓到过的结果 + 网站名」，
+ * 用户可逐条点选替换当前字段。与 sourceData（每源只存一份、覆盖式）互补，专门保留历史候选。 */
+const FC_FIELDS = SC_TEXT_FIELDS.concat(['year', 'actors', 'genres'])
+function addFieldCands(m, src, r) {
+  if (!m || !r || !src) return
+  m.fieldCands = m.fieldCands || {}
+  const t = new Date().toISOString()
+  const put = (f, v) => {
+    if (v == null || v === '' || (Array.isArray(v) && !v.length)) return
+    const arr = m.fieldCands[f] || (m.fieldCands[f] = [])
+    const ex = arr.find(x => x.src === src && JSON.stringify(x.v) === JSON.stringify(v))
+    if (ex) { ex.t = t; return }
+    arr.push({ src, v, t })
+    if (arr.length > 40) arr.splice(0, arr.length - 40)   // 防止无限膨胀
+  }
+  for (const f of SC_TEXT_FIELDS) put(f, f === 'release' ? (r.date || r.release || '') : r[f])
+  put('year', String(r.date || r.release || '').slice(0, 4))
+  put('actors', r.actors || [])
+  put('genres', r.genres || [])
+}
+function scFieldOrder(field, pri, cat) {
   const seq = []
   const bf = SC_FIELD_MAP[field]
   if (bf && pri.by_fields && Array.isArray(pri.by_fields[bf])) {
@@ -10066,15 +12274,20 @@ function scFieldOrder(field, pri) {
       seq.push(id)
     }
   }
-  for (const id of (pri.jav_censored || [])) if (!seq.includes(id)) seq.push(id)
+  /* 该番号所属分类的候选链最优先（FC2/无码/素人各有各的链），再补「全类通用」的
+   * jav_censored 列表兜底。原来这里只拼了 jav_censored，导致 FC2 片的
+   * fc2cmadb 等源即使命中，studio / publisher 这类字段也永远轮不到它。 */
+  for (const list of [cat && pri[cat], pri.jav_censored]) {
+    for (const id of (list || [])) if (!seq.includes(id)) seq.push(id)
+  }
   /* JavDB 线上源永远排在最末：只补别的源缺的字段（很多 FC2 / 无码片只有它有封面），
    * 不抢已配置站点的优先级。字段值 / 图片缺它一个就能补齐。 */
   if (!seq.includes('javdb')) seq.push('javdb')
   return seq
 }
 /* 从多源结果里为某字段挑值：按优先级取第一个有值的源 */
-function scPickField(results, field, pri) {
-  for (const id of scFieldOrder(field, pri)) {
+function scPickField(results, field, pri, cat) {
+  for (const id of scFieldOrder(field, pri, cat)) {
     const r = results[id]
     if (!r) continue
     if (field === 'poster' || field === 'fanart') {
@@ -10210,6 +12423,10 @@ async function dmmCidHasImg(cid) {
 async function scDmmResolveCid(code) {
   const s = MDCNG.splitNumber(code)
   if (!s.serial_name || !/^\d+$/.test(s.serial_number || '')) return ''
+  /* 日期式无码番号（032126-100 / 010115-001 / 072622_001 …）：serial_name 是纯数字日期，
+   * 这类厂牌（pacopacomama / 1pondo / 10musume / carib …）DMM 绝不收录，
+   * 跑 15 个前缀的图床爆破必然全落空、白等上百秒。直接放弃。 */
+  if (/^\d{6}$/.test(s.serial_name)) return ''
   const base = s.serial_name.toLowerCase().replace(/[^a-z0-9]/g, '') + String(s.serial_number).padStart(5, '0')
   const key = String(s.serial_name || '').toUpperCase()
   const seen = new Set()
@@ -10261,6 +12478,27 @@ function scCodeFromUrl(raw) {
  * 正文里又恰好含番号文本 → 曾被解析成「影片」入库，主页轮播出垃圾。命中这类标题一律视为未搜到。 */
 const SC_SEARCHY = /的搜尋結果|的搜索结果|search[\s_-]?results?\b|搜尋結果|搜索結果/i
 
+/* 带重试的候选抓取（数据源页的「重试次数」拧在这里）
+ * 只在**抛错**时重试：网络失败 / 超时 / 被拦。返回 null（站点活着但没有这个番号）不重试，
+ * 那种情况多打几次只会更快触发反爬。用户点了停止就不再重试，别让停止按钮挂在那里。 */
+async function scTryWithRetry(code, c, S) {
+  let n = 0
+  try { n = srcRetryN(c.id) } catch (_) {}
+  let lastErr = null
+  for (let i = 0; i <= n; i++) {
+    try {
+      if (i) {
+        scLog(S, c.id + '：第 ' + i + ' 次重试')
+        await new Promise(r => setTimeout(r, 600 * i))
+      }
+      return await scTryCandidate(code, c, S)
+    } catch (e) {
+      lastErr = e
+      if (S && (S.dead || S.stop)) throw e
+    }
+  }
+  throw lastErr
+}
 async function scTryCandidate(code, c, S = SCRAPE) {
   const rule = MDCNG.ruleFor(c.id)
   if (rule) {
@@ -10374,6 +12612,14 @@ function scOffFilmSources(results, gotId) {
   }
   return { off, items, anchorId: base.id, anchorYear: anchor }
 }
+/* ---------- 刮削图 WebP → JPEG（2026-12-17） ----------
+ * 麻豆区等站点封面只给 webp；缓存里按 .jpg 存、按扩展名发 Content-Type、老解码器也只认 jpg。
+ * 直接写 webp 字节进 .jpg 会让某些环节（缩略图/转码/按后缀取 MIME）读失败，所以下载后转一次。
+ * ffmpeg 容器实测支持 VP8/VP8L 解码；转失败就保留原字节（imgBufSize 已能读 webp 尺寸）。 */
+const isWebpBuf = b => !!(b && b.length > 12 && b.subarray(0, 4).toString('binary') === 'RIFF' && b.subarray(8, 12).toString('binary') === 'WEBP')
+function webpToJpegFile(src, dst) {
+  return new Promise(res => execFile(ffBin('ffmpeg'), ['-y', '-loglevel', 'error', '-i', src, '-q:v', '2', dst], { timeout: 30000 }, e => res(!e)))
+}
 /* 图片落盘（MDC-NG 规则：不看文件名，按下载后的真实宽高定角色）
    poster.jpg 竖版海报（h>w） / fanart.jpg 横版主图（w>h） / sampleNN.jpg 剧照（不与主图重复） */
 async function scSaveImages(dir, parsed, S = SCRAPE) {
@@ -10382,8 +12628,17 @@ async function scSaveImages(dir, parsed, S = SCRAPE) {
   const web = f => '/cache/movies/' + path.basename(dir) + '/images/' + f
   const out = { poster: '', fanart: '', samples: [] }
   const used = new Set()          // 已作为主图的来源 URL（剧照里剔除）
+  /* ⚠ freejavbt 给的「横版主图」其实是它 m3u8 视频的封面（.../vod.jpg），那个 CDN 现在大量 404，
+   * 404 后统一回一张 ffmpeg 抽帧兜底图 —— 实测 117 部 FC2 共用同一张（md5 e01ff67d…，380×320）。
+   * 这类「视频封面站」的图一律不收：宁可不给封面（墙上标「未刮到封面」，可用任务中心抽帧补），
+   * 也不要一整墙同一张脸。判据是主机名，换域名时补在这里就行。 */
+  const NO_IMG_HOST = /(?:^|\.)9989641\.xyz$/i
+  const dropBadImg = arr => (arr || []).filter(u => { try { return !NO_IMG_HOST.test(new URL(u).hostname) } catch (_) { return true } })
   const PORTRAIT = (sz, b) => sz.h > sz.w * (b || 1.06)
   const LANDSCAPE = (sz, b) => sz.w > sz.h * (b || 1.06)
+  /* 本次刮削独占的临时文件前缀：清理时只删自己的，绝不误删并发刮削同一部片的在飞文件 */
+  const TMP_TAG = '.tmp' + process.pid.toString(36) + '-' + Date.now().toString(36) + '-' + ((Math.random() * 1e6) | 0).toString(36) + '-'
+  let tmpSeq = 0
   const dl = async url => {
     /* deadline 30s：图片体积小，45s 的默认墙钟对单张图太宽松，一张图慢会拖住整部。
      * _dead：所属刮削任务被判定卡死、**或用户点了停止**时都要立刻放手，别继续占着图片闸。
@@ -10401,8 +12656,16 @@ async function scSaveImages(dir, parsed, S = SCRAPE) {
     try { if (IMG_HOST_OK.test(new URL(finalUrl).hostname)) b = imgMaybeDecrypt(b) } catch (_) {}
     if (/(now_printing|noimage)/i.test(finalUrl)) throw new Error('是 DMM 的「无图」占位图（跳转后 ' + finalUrl.slice(-46) + '）')
     if (b.length < 2500) throw new Error('图片太小')
-    const fp = path.join(imgDir, '.tmp' + (Math.random() * 1e9 | 0) + '.jpg')
+    let fp = path.join(imgDir, TMP_TAG + (++tmpSeq) + '.jpg')
     fs.writeFileSync(fp, b)
+    if (isWebpBuf(b)) {   // webp → jpeg
+      const jp = fp + '.c.jpg'
+      if (await webpToJpegFile(fp, jp)) {
+        try { fs.unlinkSync(fp) } catch (_) {}
+        fp = jp
+        try { b = fs.readFileSync(jp) } catch (_) {}
+      }
+    }
     const sz = imgSize(fp)
     if (!sz) { try { fs.unlinkSync(fp) } catch (_) {} throw new Error('不是有效图片') }
     /* DMM 的「无图」占位图当没图处理（规则见 scPlaceholderImg）——存下来只会得到一块白板海报 */
@@ -10469,13 +12732,13 @@ async function scSaveImages(dir, parsed, S = SCRAPE) {
       ' 张 · 横版 ' + ((parsed.fanartCands || []).length + (parsed.fanartFallback || []).length) +
       ' 张 · 剧照 ' + (parsed.samples || []).length + ' 张')
   } catch (_) {}
-  const landPool = (parsed.fanartCands || []).slice()
-  const landPoolFB = (parsed.fanartFallback || []).slice()
+  const landPool = dropBadImg(parsed.fanartCands).slice()
+  const landPoolFB = dropBadImg(parsed.fanartFallback).slice()
   /* 转投用 push（原来 unshift 会把它插到队首）——fanartCands 现在是「DMM 图床在前」，
    * 从海报池转投来的站点横版图插队会把 DMM 的 2184×1467 挤到 maxTry 之外。 */
   const toLand = pool => ({ sz, u }) => { if (LANDSCAPE(sz) && !pool.includes(u)) pool.push(u); return false }
-  const bp = (await pick(parsed.posterCands || [], PORTRAIT, sz => sz.w >= 500, 12, toLand(landPool), locP))
-    || (await pick(parsed.posterFallback || [], PORTRAIT, sz => sz.w >= 500, 8, toLand(landPoolFB), locP))
+  const bp = (await pick(dropBadImg(parsed.posterCands), PORTRAIT, sz => sz.w >= 500, 12, toLand(landPool), locP))
+    || (await pick(dropBadImg(parsed.posterFallback), PORTRAIT, sz => sz.w >= 500, 8, toLand(landPoolFB), locP))
   if (bp) {
     if (bp.local) { out.poster = web('poster.jpg'); scLog(S, '竖版海报：保留本地 ' + bp.sz.w + '×' + bp.sz.h + '（线上候选没有更大的）') }
     else { out.poster = put(bp.fp, 'poster.jpg'); used.add(bp.u); out.posterUrl = bp.u; scLog(S, '竖版海报：' + bp.sz.w + '×' + bp.sz.h + ' ← ' + bp.u.split('/').pop()) }
@@ -10526,14 +12789,22 @@ async function scSaveImages(dir, parsed, S = SCRAPE) {
   }
   out.posterMeta = out.poster ? fileMeta('poster.jpg') : null
   out.fanartMeta = out.fanart ? fileMeta('fanart.jpg') : null
-  // 清理临时文件
-  try { for (const f of fs.readdirSync(imgDir)) if (/^\.tmp/.test(f)) fs.unlinkSync(path.join(imgDir, f)) } catch (_) {}
+  // 清理临时文件：只删本次的（TMP_TAG 前缀），其它 .tmp 只清 30 分钟前的陈旧遗留。
+  // （2026-12-17 修 ENOENT：同一番号被两路并发刮削时，先结束的一路按 /^\.tmp/ 清空洞里
+  //   另一路刚写好的 .tmp → 后者 rename 时 ENOENT，整部失败；SOE-993 / SNIS-* 12 部就是这么挂的。）
+  try {
+    for (const f of fs.readdirSync(imgDir)) {
+      const q = path.join(imgDir, f)
+      if (f.startsWith(TMP_TAG)) { try { fs.unlinkSync(q) } catch (_) {} }
+      else if (/^\.tmp/.test(f)) { try { if (Date.now() - fs.statSync(q).mtimeMs > 1800000) fs.unlinkSync(q) } catch (_) {} }
+    }
+  } catch (_) {}
   return out
 }
 /* 核心字段是否已集齐：标题/日期/演员/类别/竖图/横图都有值，且字段优先级里配置的站点都已试过 */
-function scCoreComplete(results, pri, candIds, tried, dbg) {
+function scCoreComplete(results, pri, candIds, tried, dbg, cat) {
   for (const f of ['title', 'release', 'actors', 'genres', 'poster', 'fanart']) {
-    if (!scPickField(results, f, pri)) { if (dbg) dbg.push('缺字段:' + f); return false }
+    if (!scPickField(results, f, pri, cat)) { if (dbg) dbg.push('缺字段:' + f); return false }
   }
   /* 「by_fields 优先源是否都试过」的检查：剧照、标签、封面这些**肉眼可见**的字段
    * 不能为了快就跳过它们的优先源（试过跳过，结果剧照从 12 张掉到 1 张，不值）。
@@ -10565,10 +12836,14 @@ async function scSaveOne(dir, cands, role) {
     if (attempt >= MAX_TRY) break
     attempt++
     try {
-      const b = await scFetch(u, { bin: true, hdrs: { referer: u } })
+      let b = await scFetch(u, { bin: true, hdrs: { referer: u } })
       if (b.length < 2500) throw new Error('图片太小')
-      const fp = path.join(imgDir, '.tmp' + (Math.random() * 1e9 | 0) + '.jpg')
+      let fp = path.join(imgDir, '.tmp' + process.pid.toString(36) + '-' + (Math.random() * 1e9 | 0) + '.jpg')
       fs.writeFileSync(fp, b)
+      if (isWebpBuf(b)) {
+        const jp = fp + '.c.jpg'
+        if (await webpToJpegFile(fp, jp)) { try { fs.unlinkSync(fp) } catch (_) {} fp = jp; try { b = fs.readFileSync(jp) } catch (_) {} }
+      }
       const sz = imgSize(fp)
       if (!sz) { try { fs.unlinkSync(fp) } catch (_) {} throw new Error('不是有效图片') }
       if (scPlaceholderImg(sz, b.length)) { try { fs.unlinkSync(fp) } catch (_) {} throw new Error('是 DMM 的「无图」占位图') }
@@ -10623,7 +12898,7 @@ async function scrapeAsync(job) {
     let single = !!(job.url || job.sourceId)
     if (single) {
       // 单源模式：指定网址 / 指定站点，所有字段只从这一处取
-      const r = await scTryCandidate(job.code, candidates[0], S)
+      const r = await scTryWithRetry(job.code, candidates[0], S)
       if (r && (r.title || '').trim()) {
         r.sourceId = job.url ? '指定网址' : job.sourceId
         /* 键用真实源 id（指定站点模式）——下面字段合并 scPickField 按 results[源id] 取值，
@@ -10680,7 +12955,7 @@ async function scrapeAsync(job) {
       const batch = candidates.slice(i, i + SRC_BATCH)
       for (const c of batch) triedSet.add(c.id)
       S.phase = '抓取 ' + batch.map(c => c.id).join('/'); S.pct = 6 + Math.round(54 * Math.min(i + SRC_BATCH, candidates.length) / candidates.length)
-      const out = await Promise.all(batch.map(c => scTryCandidate(job.code, c, S).then(r => ({ c, r })).catch(e => ({ c, e }))))
+      const out = await Promise.all(batch.map(c => scTryWithRetry(job.code, c, S).then(r => ({ c, r })).catch(e => ({ c, e }))))
       for (const o of out) {
         const c = o.c
         if (o.e) { scLog(S, c.id + ' 失败：' + o.e.message); scTried.push({ id: c.id, ok: false, reason: o.e.message }); continue }
@@ -10694,12 +12969,12 @@ async function scrapeAsync(job) {
           scLog(S, c.id + (dmOk && c.id === 'dmm' ? '：站点需 JS 渲染（抓不到文字），已改用图床直链补封面/主图' : '：页面不含该番号或没有可用信息'))
           scTried.push({ id: c.id, ok: false, reason: dmOk && c.id === 'dmm'
             ? '站点是 JS 渲染 + 地域封锁，抓不到文字信息；封面/主图已走 DMM 图床直链'
-            : '该站页面里没有这个番号的信息（未收录 / 被反爬挡了）' })
+            : '该站页面里没有这个番号的信息（未收录）' })
         }
       }
       await collectDb()   // 已并发跑完，这里通常瞬间返回；并入后 actors 才能齐，早停才有意义
       const _dbg = []
-      if (got && !job.full && scCoreComplete(results, pri, candIds, triedSet, _dbg)) {
+      if (got && !job.full && scCoreComplete(results, pri, candIds, triedSet, _dbg, mdcCategoryOf(job.code))) {
         scLog(S, '核心字段已齐，提前收工（已聚合 ' + Object.keys(results).length + ' 个源）')
         scSkipped = candidates.slice(i + batch.length).map(x => x.id)   // 没试的源：详情页「刮削内容」里可以按需补抓
         break
@@ -10716,6 +12991,7 @@ async function scrapeAsync(job) {
     if (!got) { const dg = scFailDigest(scTried); throw new Error('「' + job.code + '」没拿到元数据（' + dg.text + '）。' + dg.hint) }
     S.phase = '合并字段'; S.pct = 60
     const pri = getSourcesData().priorities
+    const cat = mdcCategoryOf(job.code)
     /* 先判「同名不同作品」（番号撞车）：这些源的文字字段一律不进择优，否则会拼出一部不存在的片子 */
     const xf = scOffFilmSources(results, got && got.sourceId)
     const resultsTxt = xf.off.size
@@ -10727,8 +13003,8 @@ async function scrapeAsync(job) {
     }
     const pk = {}
     /* 文字字段只认「没撞车」的源；图片/剧照仍看全部源（撞车源的图已在候选里排到最后兜底） */
-    for (const f of SC_TEXT_FIELDS.concat(['actors', 'genres'])) pk[f] = scPickField(resultsTxt, f, pri)
-    for (const f of ['poster', 'fanart', 'samples']) pk[f] = scPickField(results, f, pri)
+    for (const f of SC_TEXT_FIELDS.concat(['actors', 'genres'])) pk[f] = scPickField(resultsTxt, f, pri, cat)
+    for (const f of ['poster', 'fanart', 'samples']) pk[f] = scPickField(results, f, pri, cat)
     /* 兜底：聚合择优没取到、但首个命中源里其实有 → 直接用它的（防止再出现「scraped:true 却全空」的空壳条目） */
     const fv = f => {
       if (pk[f]) return pk[f].v
@@ -10758,19 +13034,19 @@ async function scrapeAsync(job) {
     /* 剧照：把所有源按优先级串起来（某源的图全挂了就顺延到下一个源），去重后交给下载循环。
      * 撞车源的剧照是另一部片的画面，垫到最后。 */
     const samplesAll = []
-    for (const id of scFieldOrder('samples', pri)) {
+    for (const id of scFieldOrder('samples', pri, cat)) {
       if (xf.off.has(id)) continue
       const r = results[id] || {}
       for (const s of (r.samples || [])) if (samplesAll.indexOf(s) < 0) samplesAll.push(s)
     }
-    for (const id of scFieldOrder('samples', pri)) {
+    for (const id of scFieldOrder('samples', pri, cat)) {
       if (!xf.off.has(id)) continue
       const r = results[id] || {}
       for (const s of (r.samples || [])) if (samplesAll.indexOf(s) < 0) samplesAll.push(s)
     }
     const posterAll = [], fanartAll = [], posterFB = [], fanartFB = []
     const imgOrder = [], seenSrc = new Set()
-    for (const id of scFieldOrder('poster', pri).concat(scFieldOrder('fanart', pri)).concat(Object.keys(results))) {
+    for (const id of scFieldOrder('poster', pri, cat).concat(scFieldOrder('fanart', pri, cat)).concat(Object.keys(results))) {
       if (!seenSrc.has(id)) { seenSrc.add(id); imgOrder.push(id) }
     }
     for (const id of imgOrder) {
@@ -10836,6 +13112,10 @@ async function scrapeAsync(job) {
         if (r.ok && r.meta && Array.isArray(r.meta.magnets)) magnets = r.meta.magnets
       } catch (_) {}
     }
+    /* MDCX 译名归一化（照抄 mapping_actor/info.xml）：多源聚合出的演员/标签统一成中文译名，
+     * 顶层与 fields 用译名后的值；sourceData 仍保留每个源的原文（详情页可看原始抓取内容）。幂等。 */
+    const _actorsFinal = mdcxLocalizeList(fv('actors'), 'actor')
+    const _genresFinal = mdcxLocalizeList(fv('genres'), 'info')
     const meta = {
       code: job.code, fetchedAt: new Date().toISOString(), scrapedAt: new Date().toISOString(),
       scraped: true,
@@ -10846,7 +13126,7 @@ async function scrapeAsync(job) {
       offFilm: xf.items.length ? xf.items : undefined,
       title: fv('title'), plot: fv('plot'), year: (fv('release') || '').slice(0, 4),
       studio: fv('studio'), publisher: fv('publisher'), series: fv('series'), director: fv('director'),
-      release: fv('release'), runtime: fv('runtime'), actors: fv('actors'), genres: fv('genres'),
+      release: fv('release'), runtime: fv('runtime'), actors: _actorsFinal, genres: _genresFinal,
       magnets, images: imgs,
       /* 逐字段来源标注（MDC-NG 多源聚合）：每项 { v: 值, src: 来源站点 id }，详情页可单独换源 */
       fields: {
@@ -10858,8 +13138,8 @@ async function scrapeAsync(job) {
         publisher: { v: fv('publisher'), src: fsr('publisher') },
         series: { v: fv('series'), src: fsr('series') },
         director: { v: fv('director'), src: fsr('director') },
-        actors: { v: fv('actors'), src: fsr('actors') },
-        genres: { v: fv('genres'), src: fsr('genres') },
+        actors: { v: _actorsFinal, src: fsr('actors') },
+        genres: { v: _genresFinal, src: fsr('genres') },
         year: { v: (fv('release') || '').slice(0, 4), src: fsr('release') }
       },
     /* 评分 / 想看人数：javdb 独有字段，择优取（其它源没有 → 空） */
@@ -10872,6 +13152,9 @@ async function scrapeAsync(job) {
     scrapeLog: (S.log || []).slice(-200),
     sourceData: {}
     }
+    /* 字段候选池：首次刮削就把每个源抓到的所有字段都累积保存（含来源网站），
+     * 详情页可逐条查看/替换；重刮时继承老候选，不清空历史。 */
+    if (old && old.fieldCands) meta.fieldCands = JSON.parse(JSON.stringify(old.fieldCands))
     for (const [id, r] of Object.entries(results)) {
       meta.sourceData[id] = {
         usedUrl: r.usedUrl || '', title: r.title || '', plot: r.plot || '',
@@ -10882,6 +13165,8 @@ async function scrapeAsync(job) {
         posterCands: (r.posterCands || []).slice(0, 6),
         fanartCands: (r.fanartCands || []).slice(0, 6)
       }
+      /* 候选池只收「没撞车」源的文字字段：撞车片（番号同名不同作品）的标题/演员会污染候选 */
+      if (!xf.off.has(id)) addFieldCands(meta, id, r)
     }
     /* 落盘前最后一道停止闸：图片 / 磁力都拿到了，但用户可能在最后这几秒按了停止。
      * 这里抛错 → 走 catch 写一条「已手动停止」的失败记录，meta.json **不写**，
@@ -10889,6 +13174,7 @@ async function scrapeAsync(job) {
     scCheckStop(S)
     fs.mkdirSync(dir, { recursive: true })
     fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 2))
+    try { virtCacheDrop() } catch (_) {}
     mirrorMeta(job.code)   // 设置了封面/元数据目录 → 镜像一份（视频与封面分离）
     patchDataItem(job.code)   // 并回内存条目：本地影片详情/系列页立刻见新数据
     S.pct = 100; S.phase = '完成'
@@ -10897,6 +13183,7 @@ async function scrapeAsync(job) {
      * 否则详情页的「刮削日志」永远少最后一条。 */
     meta.scrapeLog = (S.log || []).slice(-200)
     try { fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 2)) } catch (_) {}
+    try { virtCacheDrop() } catch (_) {}
     scrapeHistAdd({ code: job.code, ok: true, err: '', src: got.sourceId || '', imgSrc: imgs.posterSrc || imgs.fanartSrc || '', via: job.via || '手动', at: t0, dur: Date.now() - t0 })
   } catch (e) {
     S.error = e.message
@@ -10914,13 +13201,25 @@ async function scrapeAsync(job) {
   }
 }
 /* 已刮削影片（无本地文件的虚拟条目，混进 data.json / 详情查找） */
+/* 离线资料条目缓存（2026-12-15 性能）：
+ * 每次 /data.json、/api/item、/api/scrape/list 都要遍历 cache/movies 下 5000+ 个目录并逐个
+ * stat+解析 meta.json（同步 IO，NAS 上实测约 700~900ms —— 首屏每次都要等这么久）。
+ * 这里按 TTL + 写入失效缓存整份结果：meta.json 新增/重写/删除都会调 virtCacheDrop() 立即失效，
+ * 另有 15 秒兜底 TTL 防止外部手工改文件时一直用旧值。 */
+let VIRT_CACHE = { at: 0, skipKey: '', items: null }
+const VIRT_CACHE_TTL = 600000
+function virtCacheDrop() { try { VIRT_CACHE = { at: 0, skipKey: '', items: null } } catch (_) {} }
 function scrapedVirtualItems() {
+  const skipKey = Array.isArray(CFG.virtualSkip) ? CFG.virtualSkip.join(',') : ''
+  if (VIRT_CACHE.items && VIRT_CACHE.skipKey === skipKey && Date.now() - VIRT_CACHE.at < VIRT_CACHE_TTL) return VIRT_CACHE.items
   const mdir = path.join(cacheDir(), 'movies')
   let es = []
   try { es = fs.readdirSync(mdir, { withFileTypes: true }) } catch (_) { return [] }
   const out = []
+  const skip = virtualSkipSet()   // 已随媒体源一起移出库的番号：不再补「在线资料」卡片
   for (const e of es) {
     if (!e.isDirectory()) continue
+    if (skip.size && skip.has(bare(e.name))) continue
     const meta = readMovieCache(e.name)
     if (!meta || !meta.scraped || !meta.title) continue
     const imgs = meta.images || {}
@@ -10930,7 +13229,7 @@ function scrapedVirtualItems() {
       studio: meta.studio || '', publisher: meta.publisher || '', series: meta.series || '', director: meta.director || '',
       actors: meta.actors || [], genres: meta.genres || [],
       relVideo: '', relFanart: null, relPoster: null, relSamples: [],
-      tags: videoTagsOf('', 0, 0, (meta.title || '') + ' ' + (meta.genres || []).join(' ')),
+      tags: tagsOfMetaOnly({ code: meta.code || e.name, title: meta.title || '', genres: meta.genres || [], relVideo: '' }),
       webPoster: withVer(imgs.poster, meta), webFanart: withVer(imgs.fanart, meta), webSamples: (imgs.samples || []).map(u => withVer(u, meta)),
       release: meta.release || '', runtime: meta.runtime || 0,
       size: 0, mtime: Date.parse(meta.scrapedAt || '') || 0, virtual: true,
@@ -10938,15 +13237,72 @@ function scrapedVirtualItems() {
       scrapeFields: !!(meta.fields || meta.scraped)   // 刮削过 → 详情页显示「刮削内容」入口（可逐源补抓，不必整部重刮）
     })
   }
-  return out.sort((a, b) => b.mtime - a.mtime)
+  out.sort((a, b) => b.mtime - a.mtime)
+  VIRT_CACHE = { at: Date.now(), skipKey, items: out }
+  return out
 }
 function allItems() { return ((DATA && DATA.items) || []).concat(scrapedVirtualItems()) }
 
 /* 同番号多版本合并：破解/中字/无码等同一番号的多个视频文件归为一条（files 数组带每个文件的路径/大小/独立标签）。
- * 其余字段取代表条目（已刮削的优先）；徽章取各文件并集（保序去重）；size 求和、mtime 取最大、pending/hidden/scraped 任一为真即为真。 */
-const fileOf = it => ({ relVideo: it.relVideo, size: it.size || 0, mtime: it.mtime || 0, tags: it.tags || [], pick: it.pick || undefined })
+ * 其余字段取代表条目（已刮削的优先）；徽章取各文件并集（保序去重）；size 求和、mtime 取最大、pending/hidden/scraped 任一为真即为真。
+ *
+ * 多盘影片（2026-12-17，参考 Emby 的 multi-part 处理）：CD1 / CD2 / CD3…、Disc 2、Part 3、Vol 2
+ * 视为同一部影片的「盘」，而不是不同版本或不同番号：
+ *   - 分盘属性写进 files[].cd，并稳定按盘号排序（完整版无盘号的排最后）；
+ *   - 主文件固定取第 1 盘（点播放从 CD1 起、连播队列接着 CD2/CD3…）；
+ *   - 解析不出番号的西片/合集（如 StrandedTeens.14.04.10-cd1.mp4）也能按「同目录 + 去掉 -cdN 的文件名」并成一条。 */
+const RE_DISC_TAIL = /(?:^|[-_.\s])(?:cd|disc|disk|part|vol)[-_.\s]?(\d{1,2})\s*$/i
+const RE_DISC_DIR = /^(?:cd|disc|disk|part|vol)[-_.\s]?(\d{1,2})$/i
+/* 盘号后面还跟着版本尾标的写法（ABC-123-CD1-破解 / ABC-123-CD2-中字 / -CD1-C / -CD1-4K）：
+ * 判断与剥离盘号前先把这串尾标摘掉，否则尾标一挂就识别不到盘号。只认常见版本词，避免误吃标题。 */
+const DISC_TAG_TAIL = /^(?:[\s._-]+(?:破解|中字|字幕|流出|无码|無碼|無修正|uncensored|uncut|leaked|decensored|restored|[A-DU]|[248]k|fhd|hd|60fps|www\.[a-z0-9.-]+))+$/i
+function discTagCore(name) {
+  const s = String(name || '')
+  const m = s.match(/(?:[\s._-]+(?:破解|中字|字幕|流出|无码|無碼|無修正|uncensored|uncut|leaked|decensored|restored|[A-DU]|[248]k|fhd|hd|60fps|www\.[a-z0-9.-]+))+$/i)
+  if (!m) return { core: s, tag: '' }
+  return { core: s.slice(0, m.index), tag: m[0] }
+}
+function discOf(pathOrName) {
+  const parts = String(pathOrName || '').split('/').filter(Boolean)
+  const fn = parts.length ? parts[parts.length - 1] : String(pathOrName || '')
+  const base = discTagCore(fn.replace(/\.[a-z0-9]{2,5}$/i, '')).core
+  const m = base.match(RE_DISC_TAIL)
+  if (m) { const n = parseInt(m[1], 10); if (n >= 1 && n <= 99) return n }
+  /* 目录式分盘：ABC-123/CD1/xxx.mp4 ←→ ABC-123/CD2/xxx.mp4 */
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const dm = parts[i].match(RE_DISC_DIR)
+    if (dm) { const n = parseInt(dm[1], 10); if (n >= 1 && n <= 99) return n }
+  }
+  return 0
+}
+function stripDiscSuffix(name) {
+  const s = String(name || '')
+  const dc = discTagCore(s)
+  if (dc.tag && RE_DISC_TAIL.test(dc.core)) return dc.core.replace(RE_DISC_TAIL, '').trim()
+  return s.replace(RE_DISC_TAIL, '').trim()
+}
+/* 去掉路径里的分盘目录段（CD1/Disc 2/…），让 CD1/xxx.mp4 与 CD2/xxx.mp4 归到同一个键 */
+function stripDiscDirs(rel) {
+  return String(rel || '').split('/').filter(seg => !RE_DISC_DIR.test(seg)).join('/')
+}
+/* 无番号影片的合并键：同目录 + 去掉 -cdN / 分盘目录后的文件名（Emby 的文件夹即影片模型） */
+function discGroupKey(relVideo) {
+  const p = stripDiscDirs(relVideo || '').split('/')
+  const fn = p.pop() || ''
+  const base = stripDiscSuffix(fn.replace(/\.[a-z0-9]{2,5}$/i, '')).toLowerCase()
+  return '\x00G:' + p.join('/').toLowerCase() + '|' + base
+}
+const fileOf = it => ({ relVideo: it.relVideo, size: it.size || 0, mtime: it.mtime || 0, tags: it.tags || [], cd: it.cd || discOf(it.relVideo || ''), subtitle: !!it.subtitle, uncensored: !!it.uncensored, pick: it.pick || undefined })
 function mergeCodeGroup(list) {
-  if (list.length === 1) return Object.assign({}, list[0], { files: [fileOf(list[0])].filter(f => f && f.relVideo) })
+  if (list.length === 1) {
+    const one = Object.assign({}, list[0], { files: [fileOf(list[0])].filter(f => f && f.relVideo) })
+    /* 单文件也带盘号时，把标题里的 -cdN 尾标去掉（否则卡片/详情显示「VRKM-927-cd4」这种文件名标题） */
+    if (one.cd > 0 || (one.files[0] && one.files[0].cd > 0)) {
+      const t = stripDiscSuffix(one.title || '')
+      if (t) one.title = t
+    }
+    return one
+  }
   /* 主文件 = 已刮削的里面体积最大的（原版通常最大，-U/-C 转制版较小）；全未刮削则取最大 */
   const pool = list.filter(x => x.scraped)
   const g = Object.assign({}, (pool.length ? pool : list).slice().sort((a, b) => (b.size || 0) - (a.size || 0))[0] || list[0])
@@ -10967,7 +13323,11 @@ function mergeCodeGroup(list) {
   }
   const seen = new Set(); const tags = []
   for (const x of list) for (const t of (x.tags || [])) if (!seen.has(t)) { seen.add(t); tags.push(t) }
+  /* 同番号多版本（原版 / 破解版 / 流出 / 无码）并组：标签取并集后必须再归一一次，
+   * 否则会出现「无码」和「有码」并存的自相矛盾徽章（2026-12-14：ACME-003 同时挂在 /无码/ 和 /无码破解/）。
+   * 口径复用 normMainTag —— 组内任一版本是国产 → 无码；否则有破解/流出 → 有码；再否则厂牌/目录说了算。 */
   g.tags = tags
+  normMainTag(g)
   g.size = list.reduce((s, x) => s + (x.size || 0), 0)
   g.mtime = Math.max.apply(null, list.map(x => x.mtime || 0))
   for (const k of ['hidden', 'pending', 'scraped', 'scrapeFields']) g[k] = list.some(x => x[k])
@@ -10976,17 +13336,65 @@ function mergeCodeGroup(list) {
    * 一旦和别的同番号条目并组，就会混进这个数组里充数 —— 详情页于是显示出「影片文件 2 个版本」，
    * 点开却只有两行空名字、播放按钮指向空路径（2026-10-06 IPX-497 反馈）。 */
   g.files = list.map(fileOf).filter(f => f && f.relVideo)
+  /* 多盘排序：有 CD/Disc 盘号的按盘号升序（CD1 → CD2 → …），没盘号的完整版/其他版本排后面 */
+  if (g.files.some(f => f.cd > 0)) {
+    g.files.sort((a, b) => ((a.cd > 0 ? a.cd : 9999) - (b.cd > 0 ? b.cd : 9999)) || String(a.relVideo).localeCompare(String(b.relVideo)))
+    const p1 = g.files.find(f => f.cd > 0)
+    if (p1) { g.relVideo = p1.relVideo; delete g.cachedOnly; delete g.virtual }
+    const _t = stripDiscSuffix(g.title || ''); if (_t) g.title = _t
+  }
   return g
+}
+/* 离线缓存条目（bootOfflineCache → cachedOnly）原本不带 tags —— 以前靠扫描时补，
+ * 于是「重启后没有扫描」的那段时间，影片库里 1200+ 张在线资料卡片连「有码/无码」徽章都没有
+ * （2026-12-14 实测：5144 条里 1278 条 tags 为空）。这里按与 scrapedVirtualItems 完全一致的口径兜底补齐。 */
+function tagsOfMetaOnly(it) {
+  const t = videoTagsOf('', 0, 0, (String(it.title || '') + ' ' + (it.genres || []).join(' ')).trim())
+  return normMainTag({ code: it.code, relVideo: it.relVideo, title: it.title, tags: t }).tags
+}
+/* 海报墙不放没图的卡片（用户 2026-12-14：无码页里 FC2-4912492 这种「没刮削、没封面」的
+ * 卡片照样铺在墙上很突兀）。规则：
+ *   ① 竖版横版都没有 → 整条归「识别失败待处理」，去补番号/补图；
+ *   ② 无码片（无码专页恒为横版墙）缺横版主图 → 同样归「识别失败」，否则格子里是一块空白。
+ * 只影响展示归类，不动文件、不动 relVideo，识别失败页里照旧能播放/手改番号。 */
+function markArtPending(it) {
+  const poster = !!(it.webPoster || it.relPoster)
+  const fan = !!(it.webFanart || it.relFanart)
+  if (!poster && !fan) { it.pending = true; return it }
+  if (!fan && (it.tags || []).includes('无码')) it.pending = true
+  return it
+}
+function fillEmptyTags(it) {
+  const o = (Array.isArray(it.tags) && it.tags.length) ? it : Object.assign({}, it, { tags: tagsOfMetaOnly(it) })
+  return markArtPending(o)
 }
 function groupByCode(items) {
   const groups = new Map(); const ordered = []
   for (const it of items) {
-    const k = bare(it.code) || '\x00' + (it.relVideo || it.code)   // 解析不出番号的条目各自独立
+    /* 解析不出番号的条目：同目录同名的分盘文件（CD1/CD2/…）并成一条，其余各自独立 */
+    const k = bare(it.code) || (it.relVideo ? discGroupKey(it.relVideo) : ('\x00' + (it.relVideo || it.code)))
     let a = groups.get(k)
     if (!a) { a = []; groups.set(k, a); ordered.push(a) }
     a.push(it)
   }
-  return ordered.map(mergeCodeGroup)
+  return ordered.map(mergeCodeGroup).map(fillEmptyTags)
+}
+
+/* ---------- 单条索引（2026-12-14）----------
+ * /api/item 用：把 groupByCode 的合并结果按番号建 Map 缓存。
+ * 整份 4000+ 条合并一次约 300ms，详情页每开一条都重算等于白烧 CPU；
+ * 指纹用「生成时间 + 内存修改次数 + 条目数」，数据一变（重扫/补刮/换图）就重建。 */
+let ITEM_IDX = { key: '', map: null }
+function itemByCode(code) {
+  const key = String((DATA && DATA.generated) || 0) + '|' + DATA_REV + '|' +
+    ((DATA && DATA.items) ? DATA.items.length : 0)
+  if (ITEM_IDX.key !== key || !ITEM_IDX.map) {
+    const m = new Map()
+    for (const x of groupByCode((DATA && DATA.items) || [])) m.set(bare(x.code), x)
+    for (const v of scrapedVirtualItems()) { const k = bare(v.code); if (k && !m.has(k)) m.set(k, v) }
+    ITEM_IDX = { key: key, map: m }
+  }
+  return ITEM_IDX.map.get(code) || null
 }
 
 /* ---------- 订阅：本地订阅单 + 线上新作聚合 ----------
@@ -11171,6 +13579,11 @@ function autoIngestQueue(codes, via = '订阅', front = false, subId = '') {
  * 这里只拦「每次启动 / 每次扫描自动塞回队列」那条路。 */
 const SCRAPE_FAIL_COOL_MS = 7 * 24 * 3600 * 1000
 
+/* 合法番号判据（自动刮削队列共用）：带字母 + 数字，或日期式无码番号 */
+function autoScrapeCodeOk(c) {
+  c = String(c || '')
+  return /^\d{6}-\d{2,4}$/.test(c) || (/[A-Z]/.test(c) && /\d/.test(c))
+}
 /* 把「还没刮过」的影片排队进后台刮削队列（设置页 autoScrapeNew 可关，默认开）。
  * 两类：① 识别失败待处理（无 nfo 标题）且番号可解析；② 有 nfo 标题但**没有海报图**的
  * （relPoster/webPoster 都没有）—— 海报墙封面空缺的大头。
@@ -11180,7 +13593,7 @@ const SCRAPE_FAIL_COOL_MS = 7 * 24 * 3600 * 1000
 function autoQueueMissingCovers(items, via) {
   if (CFG.autoScrapeNew === false) return 0
   if (!Array.isArray(items) || !items.length) return 0
-  const codeOk = c => /^\d{6}-\d{2,4}$/.test(c) || (/[A-Z]/.test(c) && /\d/.test(c))
+  const codeOk = autoScrapeCodeOk
   const fresh = []
   let cooled = 0        // 因「最近刮失败」被跳过的数量（打进日志，方便确认机制真的在生效）
   for (const it of items) {
@@ -11205,8 +13618,10 @@ function autoQueueMissingCovers(items, via) {
     } catch (_) {}
     /* ① 识别失败待处理；② 从未刮过且本地/缓存都没有海报图（封面空缺） */
     if (!it.pending && !(!it.scraped && !it.relPoster && !it.webPoster)) continue
+    /* 正在刮的番号不要重复塞回队列（边扫描边刮削期间扫描收尾时会大量处于 active） */
+    if (AUTO_INGEST && AUTO_INGEST.active && Object.keys(AUTO_INGEST.active).some(k => bare(k) === bare(code))) continue
     fresh.push(code)
-    if (fresh.length >= 500) break
+    if (fresh.length >= 5000) break
   }
   if (cooled) console.log('[scan] 自动刮削跳过 ' + cooled + ' 个最近刮失败的番号（冷却 ' + (SCRAPE_FAIL_COOL_MS / 86400000) + ' 天，可手动刮削）')
   if (fresh.length) {
@@ -11488,6 +13903,27 @@ function scrapeHistBackfillImgSrc() {
     } catch (_) {}
   }
   if (changed) { try { fs.writeFileSync(SCRAPE_HIST_FILE(), JSON.stringify(SCRAPE_HIST.list)) } catch (_) {} }
+}
+/* ---------- 历史记录的「封面现状」实时判定（2026-12-17） ----------
+ * 用户需求：把「刮削到有元数据但没有封面图」的任务从成功里单独分类出来。
+ * imgSrc 是刮削当时的快照（图片来源站名），之后手动裁剪 / 抽帧换封面 / 手动补图都会变；
+ * 所以每次返回历史时按 cache/movies/<safe>/images 里 poster.jpg / fanart.jpg 是否真的有文件现查，
+ * 结果 memo 30 秒（2.5s 轮询不会反复打盘）。前端拿到 h.hasImg 后归入「无封面」分类。 */
+const HIST_COVER = { at: 0, map: new Map() }
+function histHasCover(code) {
+  const k = String(code || '')
+  if (!k) return false
+  if (Date.now() - HIST_COVER.at > 30000) { HIST_COVER.at = Date.now(); HIST_COVER.map.clear() }
+  if (HIST_COVER.map.has(k)) return HIST_COVER.map.get(k)
+  let has = false
+  try {
+    const dir = path.join(cacheDir(), 'movies', k.replace(/[^\w.-]/g, '_'), 'images')
+    for (const n of ['poster.jpg', 'fanart.jpg']) {
+      try { if (fs.statSync(path.join(dir, n)).size > 500) { has = true; break } } catch (_) {}
+    }
+  } catch (_) {}
+  HIST_COVER.map.set(k, has)
+  return has
 }
 function scrapeHistAdd(rec) {
   scrapeHistLoad()
@@ -12139,8 +14575,886 @@ async function subsFeed(force, auto) {
   return data
 }
 
+/* ================= 批量补演员名（2026-12-11） =================
+ * 起因：线上 2243 部「刮削成功但演员一栏是空的」——根因是 jav321 规则里的
+ * `extract: (.*)（.*）` 把不带括号的名字全丢空了（见 mdcng.js 里 extract.keep 的注释）。
+ * 规则修好之后，**已经存进 cache 的旧数据仍然没有演员**，只有重新抓一次才会补上；
+ * 两千多部一部部手点不现实，所以给一个可停可续的后台批量任务：
+ *   · 只补空字段：actors 已有值的跳过；`fields.actors.src === '手动'` 的更不许碰（用户手填的）
+ *   · 每部最多试 2 个源（jav321 → javdb），命中即收工，失败就记一笔往下走
+ *   · 串行 + 每部间隔 700ms（别把站点打急）
+ *   · 进度用 GET /api/scrape/actors 查，POST {action:'stop'} 随时停（停下已处理的不回滚）
+ * 命中写回时来源标「补抓」而不是「手动」，这样重刮/换源时它仍然可以被覆盖，语义更准。 */
+const ACTOR_FIX = { running: false, stop: false, q: [], done: 0, total: 0, ok: 0, fail: 0, skip: 0, cur: '', startedAt: 0, lastErr: '', force: false }
+/* 待补清单：影片库里「已刮 + 演员为空」的番号。按 data.json 的顺序来，不额外读盘。 */
+function actorFixCodes(limit) {
+  const out = []
+  for (const it of ((DATA && DATA.items) || [])) {
+    if (!it || it.scraped !== true) continue
+    if (Array.isArray(it.actors) && it.actors.length) continue
+    const code = String(it.code || '').trim()
+    if (!code) continue
+    out.push(code)
+    if (limit && out.length >= limit) break
+  }
+  return out
+}
+async function actorFixOne(code, force) {
+  const m = readMovieCache(code)
+  if (!m) return 'skip'
+  const cur = (m.fields && m.fields.actors) || null
+  if (cur && cur.src === '手动') return 'skip'                       // 手填的绝不覆盖
+  /* force（2026-12-14）：演员「有值但是错的」也要重抓 —— 线上 227 部 jav321 旧规则
+   * 截断留下的合集误标（整部 BEST 只挂了一个女优）就是这种：有值、但值不对。
+   * 非 force 时保持原语义：只补空字段。 */
+  if (!force && Array.isArray(m.actors) && m.actors.length) return 'skip'
+  for (const src of ['jav321', 'javdb']) {
+    let r = null
+    try {
+      if (src === 'javdb') r = await onlineScrapeSource(code)
+      else {
+        const cand = scCandidatesMulti(code).find(c => c.id === src)
+        if (cand) r = await scTryCandidate(code, cand)
+      }
+    } catch (_) { r = null }
+    const arr = (r && Array.isArray(r.actors)) ? r.actors.map(s => String(s || '').trim()).filter(Boolean) : []
+    if (arr.length) {
+      m.fields = m.fields || {}
+      m.fields.actors = { v: arr, src: '补抓' }
+      m.actors = arr
+      m.scrapedAt = new Date().toISOString()
+      try { writeMovieCacheFile(code, m) } catch (_) {}
+      try { mirrorMeta(code) } catch (_) {}
+      try { patchDataItem(code) } catch (_) {}
+      return 'ok'
+    }
+  }
+  return 'fail'
+}
+async function actorFixRun() {
+  if (ACTOR_FIX.running) return
+  ACTOR_FIX.running = true; ACTOR_FIX.stop = false
+  ACTOR_FIX.done = 0; ACTOR_FIX.ok = 0; ACTOR_FIX.fail = 0; ACTOR_FIX.skip = 0
+  ACTOR_FIX.total = ACTOR_FIX.q.length; ACTOR_FIX.startedAt = Date.now(); ACTOR_FIX.lastErr = ''
+  while (ACTOR_FIX.q.length && !ACTOR_FIX.stop) {
+    const code = ACTOR_FIX.q.shift()
+    ACTOR_FIX.cur = code
+    try {
+      const r = await actorFixOne(code, ACTOR_FIX.force)
+      if (r === 'ok') ACTOR_FIX.ok++
+      else if (r === 'fail') ACTOR_FIX.fail++
+      else ACTOR_FIX.skip++
+    } catch (e) { ACTOR_FIX.fail++; ACTOR_FIX.lastErr = code + '：' + e.message }
+    ACTOR_FIX.done++
+    if (ACTOR_FIX.q.length && !ACTOR_FIX.stop) await new Promise(s => setTimeout(s, 700))
+  }
+  ACTOR_FIX.running = false; ACTOR_FIX.cur = ''; ACTOR_FIX.q = []
+}
+
+/* ================= 删除网盘源文件（详情页「删除」联动，2026-12-14） =================
+ * 需求：详情页删除影片时，不只清库里的记录，还要把网盘上的源文件也删掉，
+ * 并把删除的文件与路径回给前端弹窗。只处理网盘来源（115 / 光鸭 / WebDAV）；本地挂载目录文件不动。
+ *   115：按 pickcode 查文件信息（/files/get_info 拿 fid + 所在目录 cid）→ /rb/delete 移入回收站（可恢复）。
+ *   WebDAV：标准 DELETE。
+ *   光鸭：官方接口模式走 /nd.bizuserres.s/v1/file/delete_file（异步任务，返回 taskId）；WebDAV 模式走 DELETE。 */
+function netSrcMeta(rel) {
+  const v = v115RelParse(rel)
+  if (v) {
+    const nm = String((v115Cfg(v.n) || {}).name || '').trim()
+    const p = String(v.p || '').replace(/^\/+/, '')
+    return {
+      kind: '115', acct: v.n,
+      label: '115 网盘' + (v.n > 1 ? ('（' + (nm || ('账号 ' + v.n)) + '）') : ''),
+      path: '/' + p, name: p.split('/').pop() || ''
+    }
+  }
+  const d = davSplitRel(rel)
+  if (d) {
+    const nm = String((davCfg(d.kind, d.n) || {}).name || '').trim()
+    const p = String(d.p || '').replace(/^\/+/, '')
+    return {
+      kind: d.kind === 'guangya' ? 'guangya' : 'webdav', acct: d.n,
+      label: (d.kind === 'guangya' ? '光鸭网盘' : 'WebDAV') + (d.n > 1 ? ('（' + (nm || ('账号 ' + d.n)) + '）') : ''),
+      path: '/' + p, name: p.split('/').pop() || ''
+    }
+  }
+  return null
+}
+/* 115：按 pickcode 定位文件并移入回收站。errno 231011（文件已删除，请勿重复操作）视作已删除。 */
+async function v115DelByPick(pick, n) {
+  pick = String(pick || '').trim()
+  if (!pick) throw new Error('缺少 pickcode，无法定位 115 文件')
+  const j = await v115Json('/files/get_info?pick_code=' + encodeURIComponent(pick), null, n)
+  let d = j && j.data
+  if (Array.isArray(d)) d = d[0]
+  if (!d || !d.fid) throw new Error('115 里找不到这个文件（可能已被删除）')
+  const fid = String(d.fid), pid = String(d.cid || d.pid || '')
+  const form = new URLSearchParams({ 'fid[0]': fid, ignore_warn: '1' })
+  if (pid) form.set('pid', pid)
+  const rs = await v115FetchRaw(V115_API + '/rb/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: form.toString()
+  }, n)
+  const txt = await rs.text().catch(() => '')
+  let r = null
+  try { r = JSON.parse(txt) } catch (_) {}
+  if (!r) throw new Error('115 删除接口返回异常（HTTP ' + rs.status + '）')
+  const errno = Number(r.errno || r.errNo || 0)
+  const good = r.state === true || r.state === 1 || r.state === '1' || (r.state === undefined && !errno)
+  if (good) {
+    try { v115AuthCdClear('web', n) } catch (_) {}
+    /* 让这个文件所在目录的列目录快照 / 目录树缓存立刻失效，避免 10 分钟内重扫从旧缓存把它复活 */
+    try { V115_SNAP.delete(n + '|' + pid); V115_TREE.delete(n + '|' + pid); if (typeof saveV115Tree === 'function') saveV115Tree() } catch (_) {}
+    return { already: false, fid, pid }
+  }
+  const raw = String(r.error || r.msg || r.message || ('errno ' + errno))
+  if (errno === 231011 || /已删除|请勿重复/.test(raw)) {
+    try { V115_SNAP.delete(n + '|' + pid); V115_TREE.delete(n + '|' + pid); if (typeof saveV115Tree === 'function') saveV115Tree() } catch (_) {}
+    return { already: true, fid, pid }
+  }
+  if (/频繁|限流|稍后/.test(raw)) { try { v115MarkBlocked() } catch (_) {} }
+  if (v115LoginErrCode(r) || v115LoginErrText(raw)) {
+    try { v115AuthCdHit('web', n, raw) } catch (_) {}
+    throw v115AuthCdErr('web', n)
+  }
+  throw new Error('115 删除失败：' + raw)
+}
+/* 删除一条网盘源文件；永远 resolve（不抛），失败挂在 error 上由前端弹窗逐条展示。 */
+async function netSrcDelete(rel, pick) {
+  const meta = netSrcMeta(rel)
+  if (!meta) return { ok: false, skipped: true, label: '本地/在线', path: String(rel || ''), rel, error: '非网盘来源，未删除' }
+  const out = { ok: false, kind: meta.kind, label: meta.label, path: meta.path, rel, name: meta.name }
+  try {
+    if (meta.kind === '115') {
+      const r = await v115DelByPick(pick, meta.acct)
+      out.ok = true
+      out.note = r.already ? '网盘上已不存在' : '已移入 115 回收站'
+      try { V115_MAP.delete(rel) } catch (_) {}
+      return out
+    }
+    if (meta.kind === 'guangya' && gyIsApi('guangya', meta.acct)) {
+      const p = String(meta.path || '').replace(/^\/+/, '')
+      const fileId = await gyResolveId(p, meta.acct)
+      if (!fileId) throw new Error('光鸭里找不到这个文件')
+      let j = null, err = null
+      for (const pre of ['/nd.bizuserres.s/v1/file/delete_file', '/userres/v1/file/delete_file']) {
+        try {
+          j = await gyApi(GY_API_BASE + pre, { json: { fileIds: [String(fileId)] } }, meta.acct)
+          const uj = gyUnwrap(j) || {}
+          const code = j && (j.code !== undefined ? j.code : uj.code)
+          const msg = String((j && (j.message || j.msg || j.error)) || uj.message || uj.msg || '')
+          const fail = (code !== undefined && code !== null && code !== '' && Number(code) !== 0 && Number(code) !== 200) ||
+            (j && j.success === false) || /^(error|fail)/i.test(msg)
+          if (fail) throw new Error(msg || ('code ' + code))
+          err = null
+          break
+        } catch (e) {
+          err = e
+          /* 只有路径不存在（404）才换另一个前缀重试；鉴权/业务失败直接抛出 */
+          if (!/HTTP 404|not found/i.test(String((e && e.message) || e))) break
+        }
+      }
+      if (err) throw err
+      const uj = gyUnwrap(j) || {}
+      const taskId = uj.taskId || uj.task_id || (j && (j.taskId || j.task_id)) || ''
+      /* 列目录快照失效，避免 10 分钟内重扫从旧缓存把它复活 */
+      try {
+        const relP = String(rel).replace(/^(?:dav|gy)(?:@\d+)?:\//i, '')
+        const segs = relP.split('/').filter(Boolean); segs.pop()
+        DAV_SNAP.delete(davInst('guangya', meta.acct) + ' ' + segs.join('/'))
+        GY_IDS.delete(meta.acct + '|' + relP)
+      } catch (_) {}
+      out.ok = true
+      out.note = taskId ? '已提交光鸭删除任务' : '已删除'
+      return out
+    }
+    const sp = davSplitRel(rel)
+    const r = await davReq(sp.kind, 'DELETE', sp.p, {}, sp.n)
+    if (r.status === 200 || r.status === 202 || r.status === 204) {
+      try {
+        const segs = String(sp.p || '').split('/').filter(Boolean); segs.pop()
+        DAV_SNAP.delete(davInst(sp.kind, sp.n) + ' ' + segs.join('/'))
+      } catch (_) {}
+      out.ok = true; out.note = '已删除'; return out
+    }
+    if (r.status === 404) {
+      try {
+        const segs = String(sp.p || '').split('/').filter(Boolean); segs.pop()
+        DAV_SNAP.delete(davInst(sp.kind, sp.n) + ' ' + segs.join('/'))
+      } catch (_) {}
+      out.ok = true; out.note = '网盘上已不存在'; return out
+    }
+    throw new Error('WebDAV 删除失败：HTTP ' + r.status)
+  } catch (e) {
+    out.error = String((e && e.message) || e || '删除失败')
+    return out
+  }
+}
+
+/* ================= 演员自动整理（2026-12-14）=================
+ * 用户要求：「根据网站、维基百科、头像识别把重复的合并，把没有资料的补全，没有头像的也补全」。
+ * 这里做成后台任务 + 前端按钮（演员页「✨ 自动整理」）：
+ *   ① 合并重复：minnano mnid 相同 / 头像文件内容完全相同 / JavDB 演员 id 相同 /
+ *      维基百科页面（重定向、別名）互相指向，四种证据任一成立才合并（落 actor-merge.json，可撤销）；
+ *   ② 补资料：JavDB 补全表 actress_fix / actors_full、维基百科 AV女优 信息框；
+ *      补出的字段写到 actors-tidy.json 覆盖层（不改原名册，每日同步也冲不掉）；
+ *   ③ 补头像：本地 cache/actors 已有文件但名册 icon 为空（直接点亮）、JavDB 头像 CDN、
+ *      actress_fix 头像地址、relay 头像、维基百科页面图；孤儿演员补到 actresses-extra.json。 */
+const ATIDY = { running: false, stop: false, phase: '', done: 0, total: 0, merged: 0, profiles: 0, avatars: 0, log: [], startedAt: 0, finishedAt: 0, error: '' }
+function atLog(msg) {
+  ATIDY.log.push(new Date().toLocaleTimeString('zh-CN', { hour12: false }) + '  ' + msg)
+  if (ATIDY.log.length > 300) ATIDY.log.splice(0, ATIDY.log.length - 300)
+  try { console.log('[actor-tidy] ' + msg) } catch (_) {}
+}
+function atTidyFile() { return path.join(cacheDir(), 'actors-tidy.json') }
+function readTidy() { try { const v = JSON.parse(fs.readFileSync(atTidyFile(), 'utf8')); return (v && typeof v === 'object' && !Array.isArray(v)) ? v : {} } catch (_) { return {} } }
+function writeTidy(o) {
+  try {
+    const fp = atTidyFile(), t = fp + '.tmp'
+    fs.writeFileSync(t, JSON.stringify(o))
+    fs.renameSync(t, fp)
+  } catch (_) {}
+}
+function atTidyMtime() { try { return String(fs.statSync(atTidyFile()).mtimeMs) } catch (_) { return '0' } }
+const AT_NORM = s => {
+  const strip = String(s || '').replace(/[（(][^）)]*[）)]/g, '')
+  return cnormJa(strip) || cnormJa(s)
+}
+function atIconFileExists(a) {
+  const ic = String((a && a.icon) || '')
+  if (ic) {
+    if (ic.startsWith('/cache/')) { try { return fs.statSync(path.join(cacheDir(), ic.slice('/cache/'.length))).isFile() } catch (_) { return false } }
+    const fn = path.basename(ic)
+    for (const d of [path.join(UI_ROOT, 'actresses'), path.join(cacheDir(), 'actors')]) {
+      try { if (fs.statSync(path.join(d, fn)).isFile()) return true } catch (_) {}
+    }
+  }
+  try {
+    const k = avaKey(a || {}, a && a.mnid)
+    for (const ext of ['.jpg', '.png', '.webp']) if (fs.existsSync(path.join(cacheDir(), 'actors', k + ext))) return true
+  } catch (_) {}
+  return false
+}
+function atIconPathOk(ic) {
+  ic = String(ic || '')
+  if (!ic) return false
+  if (ic.startsWith('/cache/')) { try { return fs.statSync(path.join(cacheDir(), ic.slice('/cache/'.length))).isFile() } catch (_) { return false } }
+  const fn = path.basename(ic)
+  for (const d of [path.join(UI_ROOT, 'actresses'), path.join(cacheDir(), 'actors')]) {
+    try { if (fs.statSync(path.join(d, fn)).isFile()) return true } catch (_) {}
+  }
+  return false
+}
+function atIsImgBuf(b) {
+  return !!(b && b.length > 1500 && ((b[0] === 0xFF && b[1] === 0xD8) || (b[0] === 0x89 && b[1] === 0x50) || (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46)))
+}
+function atSaveAvatar(key, buf) {
+  if (!atIsImgBuf(buf) || !key) return ''
+  try {
+    const dir = path.join(cacheDir(), 'actors'); fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, key + '.jpg'), buf)
+    return '/actresses/' + key + '.jpg'
+  } catch (_) { return '' }
+}
+async function atFetchImgBuf(url, referer) {
+  if (!url || !/^https?:\/\//i.test(url)) return null
+  try {
+    const hd = { 'user-agent': WEB_UA, accept: 'image/jpeg,image/png,image/webp,*/*' }
+    if (referer) hd.referer = referer
+    const r = await fetch(url, { headers: hd, signal: AbortSignal.timeout(12000), redirect: 'follow' })
+    if (!r.ok) return null
+    const b = Buffer.from(await r.arrayBuffer())
+    return atIsImgBuf(b) ? b : null
+  } catch (_) { return null }
+}
+function atJdbAvatarUrl(id) {
+  id = String(id || '').trim()
+  if (!/^[A-Za-z0-9]+$/.test(id)) return ''
+  return 'https://tp.spfcas.com/rhe951l4q/avatars/' + id.slice(0, 2).toLowerCase() + '/' + id + '.jpg'
+}
+/* 维基百科 wikitext 解析（AV女優 信息框） */
+function atParseWiki(wt) {
+  const s = String(wt || '')
+  const isAV = /AV女優|AV男優|アダルトビデオ|AV女优|AV男优/.test(s)
+  const clean = v => String(v || '')
+    .replace(/<br\s*\/?>/gi, '、')
+    .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
+    .replace(/\[\[([^\]]+)\]\]/g, '$1')
+    .replace(/\{\{[^{}]*\}\}/g, '')
+    .replace(/<[^>]+>/g, '').replace(/'{2,}/g, '').replace(/\s+/g, ' ').trim()
+  /* 取 {{AV女優 ...}} 模板并按顶层 | 切开 */
+  const kv = {}
+  const start = s.search(/\{\{\s*AV女優/)
+  if (start < 0) return { isAV, fields: {}, aliases: [] }
+  if (start >= 0) {
+    let i = start, depth = 0, end = s.length
+    for (; i < s.length - 1; i++) {
+      if (s[i] === '{' && s[i + 1] === '{') { depth++; i++; continue }
+      if (s[i] === '}' && s[i + 1] === '}') { depth--; if (depth === 0) { end = i; break } i++; continue }
+    }
+    const blk = s.slice(start + 2, end)
+    const parts = []; let cur = '', bd = 0, ld = 0
+    for (let j = 0; j < blk.length; j++) {
+      const c = blk[j]
+      if (c === '{' && blk[j + 1] === '{') { bd++; cur += '{{'; j++; continue }
+      if (c === '}' && blk[j + 1] === '}') { bd = Math.max(0, bd - 1); cur += '}}'; j++; continue }
+      if (c === '[' && blk[j + 1] === '[') { ld++; cur += '[['; j++; continue }
+      if (c === ']' && blk[j + 1] === ']') { ld = Math.max(0, ld - 1); cur += ']]'; j++; continue }
+      if (c === '|' && !bd && !ld) { parts.push(cur); cur = ''; continue }
+      cur += c
+    }
+    parts.push(cur)
+    for (const p of parts.slice(1)) {
+      const m = p.match(/^\s*([^=]+?)\s*=\s*([\s\S]*)$/)
+      if (m) kv[m[1].trim()] = m[2].trim()
+    }
+  }
+  const get = (...names) => { for (const n of names) if (kv[n] != null && String(kv[n]).trim()) return kv[n]; return '' }
+  const num = v => { const m = String(v || '').match(/(\d+(?:\.\d+)?)/); return m ? m[1] : '' }
+  const cm = v => { const n = num(v); return n ? n + 'cm' : '' }
+  let birthday = ''
+  const by = num(get('生年')), bm = num(get('生月')), bd = num(get('生日'))
+  if (by && bm && bd) birthday = by + '-' + String(bm).padStart(2, '0') + '-' + String(bd).padStart(2, '0')
+  if (!birthday) {
+    const raw = String(get('生年月日') || '')
+    const m = raw.match(/(19|20)\d{2}/)
+    if (m) {
+      const md = raw.match(/(\d{1,2})\s*[月\/-]\s*(\d{1,2})/)
+      birthday = m[0] + (md ? '-' + String(md[1]).padStart(2, '0') + '-' + String(md[2]).padStart(2, '0') : '')
+    }
+  }
+  if (!birthday) {
+    const m = s.match(/(19|20)\d{2}年\s*\d{1,2}月\s*\d{1,2}日/)
+    if (m) { const g = m[0].match(/(\d{4})年(\d{1,2})月(\d{1,2})日/); birthday = g[1] + '-' + String(g[2]).padStart(2, '0') + '-' + String(g[3]).padStart(2, '0') }
+  }
+  let bust = num(get('バスト')), waist = num(get('ウエスト')), hip = num(get('ヒップ'))
+  const sc = String(get('スリーサイズ') || '').match(/B\s*(\d+(?:\.\d+)?)\D+W\s*(\d+(?:\.\d+)?)\D+H\s*(\d+(?:\.\d+)?)/i)
+  if (sc) { bust = bust || sc[1]; waist = waist || sc[2]; hip = hip || sc[3] }
+  const cupM = String(get('カップ')).match(/([A-Za-z])/)
+  const bloodRaw = clean(get('血液型'))
+  const rawAlias = get('別名')
+  const aliases = []
+  if (rawAlias) {
+    rawAlias.split(/<br\s*\/?>|、|,|，|\n/).forEach(x => {
+      const n = clean(x).replace(/^[（(]|[）)]$/g, '').trim()
+      if (n && !aliases.includes(n)) aliases.push(n)
+    })
+  }
+  const hs = num(get('身長')), shoe = num(get('靴', '靴のサイズ'))
+  return {
+    isAV,
+    fields: {
+      birthday,
+      height: cm(hs),
+      breast: bust ? bust + 'cm' : '',
+      waist: waist ? waist + 'cm' : '',
+      hip: hip ? hip + 'cm' : '',
+      cup: cupM ? cupM[1].toUpperCase() : '',
+      blood: bloodRaw ? (/型/.test(bloodRaw) ? bloodRaw : bloodRaw + '型') : '',
+      place: clean(get('出身地')),
+      agency: clean(get('所属事務所', '事務所', '所属')),
+      period: clean(get('活動期間', 'AV出演期間')),
+      debut: clean(get('デビュー')),
+      hobby: clean(get('趣味')),
+      shoe: shoe ? shoe + 'cm' : '',
+      furi: clean(get('ふりがな'))
+    },
+    aliases
+  }
+}
+async function atWikiBatch(titles) {
+  const out = { pages: new Map(), redirect: new Map() }
+  const uniq = [...new Set((titles || []).filter(Boolean).map(String))]
+  for (let i = 0; i < uniq.length; i += 42) {
+    const chunk = uniq.slice(i, i + 42)
+    const url = 'https://ja.wikipedia.org/w/api.php?action=query&format=json&formatversion=2&redirects=1&prop=revisions|pageimages&rvprop=content&rvslots=main&piprop=thumbnail&pithumbsize=400&titles=' +
+      chunk.map(encodeURIComponent).join('|')
+    let j = null
+    for (let a = 0; a < 2 && !j; a++) {
+      try {
+        const r = await fetch(url, { signal: AbortSignal.timeout(22000), headers: { 'user-agent': 'javpaco-actor-tidy/1.0 (self-hosted)', accept: 'application/json' } })
+        const t = await r.text()
+        try { j = JSON.parse(t) } catch (_) { await new Promise(s => setTimeout(s, 2500)) }
+      } catch (_) { await new Promise(s => setTimeout(s, 1500)) }
+    }
+    if (!j) continue
+    const q = j.query || {}
+    const normMap = new Map(); for (const x of (q.normalized || [])) normMap.set(x.from, x.to)
+    const redMap = new Map(); for (const x of (q.redirects || [])) redMap.set(x.from, x.to)
+    const resolve = n => { let c = n; for (let k = 0; k < 4; k++) { const n2 = redMap.get(c) || normMap.get(c) || c; if (n2 === c) break; c = n2 } return c }
+    const byTitle = new Map()
+    for (const p of (q.pages || [])) {
+      if (!p || p.missing) continue
+      const rev = (p.revisions || [])[0] || {}
+      const txt = (rev.slots && rev.slots.main && rev.slots.main.content) || ''
+      byTitle.set(p.title, { title: p.title, wikitext: txt, thumb: (p.thumbnail && p.thumbnail.source) || '' })
+    }
+    for (const t of chunk) {
+      const rr = resolve(t)
+      if (byTitle.has(rr)) { out.redirect.set(t, rr); out.pages.set(rr, byTitle.get(rr)) }
+    }
+    for (const [k, v] of byTitle) out.pages.set(k, v)
+    await new Promise(s => setTimeout(s, 850))
+  }
+  return out
+}
+async function actorTidyRun() {
+  if (ATIDY.running) return
+  ATIDY.running = true; ATIDY.stop = false; ATIDY.phase = '准备数据'; ATIDY.done = 0; ATIDY.total = 0
+  ATIDY.merged = 0; ATIDY.profiles = 0; ATIDY.avatars = 0; ATIDY.error = ''; ATIDY.log = []
+  ATIDY.startedAt = Date.now(); ATIDY.finishedAt = 0
+  try {
+    const R = JSON.parse(fs.readFileSync(ROSTER, 'utf8'))
+    const ex = readExtraRoster()
+    const map = readMerge()
+    const tidy = readTidy()
+    let JC = {}, FIX = {}, AF = []
+    try { JC = JSON.parse(fs.readFileSync(path.join(cacheDir(), 'jdb-codes.json'), 'utf8')) || {} } catch (_) {}
+    try { FIX = (JSON.parse(fs.readFileSync(path.join(cacheDir(), 'male', 'actress_fix.json'), 'utf8')) || {}).map || {} } catch (_) {}
+    try { AF = (JSON.parse(fs.readFileSync(path.join(cacheDir(), 'male', 'actors_full.json'), 'utf8')) || {}).list || [] } catch (_) {}
+    const afById = new Map(); for (const a of AF) if (a && a.id) afById.set(a.id, a)
+    const fixByNorm = new Map(); for (const k of Object.keys(FIX)) { const n = AT_NORM(k); if (n && !fixByNorm.has(n)) fixByNorm.set(n, FIX[k]) }
+    /* 影片库里各个演员名的影片数 */
+    const libCnt = {}
+    for (const it of ((DATA && DATA.items) || [])) {
+      if (!it || it.hidden) continue
+      for (const a of (it.actors || [])) { const s = String(a || '').trim(); if (s) libCnt[s] = (libCnt[s] || 0) + 1 }
+    }
+    const libNames = Object.keys(libCnt)
+    /* 名册记录索引（主名/别名/日文名） */
+    const recByKey = new Map()
+    const addKey = (k, r) => { const n = AT_NORM(k); if (n && !recByKey.has(n)) recByKey.set(n, r) }
+    for (const r of R) {
+      if (!r) continue
+      addKey(r.name, r); addKey(r.mcanon, r); addKey(r.name_ja, r); addKey(r.name_zh, r); addKey(r.name_en, r)
+      ;(Array.isArray(r.alias) ? r.alias : []).forEach(x => addKey(x, r))
+    }
+    const libRec = new Map()      // libName → rec
+    const recLibCount = new Map() // rec → 影片数
+    const orphanNames = []
+    for (const nm of libNames) {
+      const r = recByKey.get(AT_NORM(nm))
+      if (r) { libRec.set(nm, r); recLibCount.set(r, (recLibCount.get(r) || 0) + libCnt[nm]) }
+      else orphanNames.push(nm)
+    }
+    const scoreOf = r => (recLibCount.get(r) || 0) * 10 + (r.birthday || r.height || r.cup || r.breast ? 5 : 0) + (atIconFileExists(r) ? 3 : 0) + Math.min(50, (Number(r.videoCount) || 0) / 20) + (r.mcanon ? 1 : 0)
+    const mergePair = (drop, keep, why) => {
+      drop = String(drop || '').trim(); keep = String(keep || '').trim()
+      if (!drop || !keep || AT_NORM(drop) === AT_NORM(keep)) return false
+      if (!mergeAdd(map, drop, keep)) return false
+      ATIDY.merged++
+      atLog('合并重复：' + drop + ' → ' + keep + '（' + why + '）')
+      return true
+    }
+    /* ---------- ① 合并：mnid 相同 ---------- */
+    ATIDY.phase = '识别重复（站点 mnid / 头像 / JavDB / 维基）'
+    const byMnid = new Map()
+    for (const r of R) {
+      if (!r || !r.mnid) continue
+      const k = String(r.mnid).replace(/\D/g, '')
+      if (!k) continue
+      if (!byMnid.has(k)) byMnid.set(k, [])
+      byMnid.get(k).push(r)
+    }
+    for (const g of byMnid.values()) {
+      if (ATIDY.stop) break
+      const names = [...new Set(g.map(r => r.name).filter(Boolean))]
+      if (names.length < 2) continue
+      g.sort((a, b) => scoreOf(b) - scoreOf(a))
+      const keep = g[0]
+      for (const r of g.slice(1)) if (r.name && r.name !== keep.name) mergePair(r.name, keep.name, 'mnid ' + r.mnid)
+    }
+    /* ---------- ② 合并：头像文件内容完全相同 ---------- */
+    const crypto = require('crypto')
+    const byHash = new Map()
+    for (const [libName, rec] of libRec) {
+      if (ATIDY.stop) break
+      let fp = ''
+      const ic = String(rec.icon || '')
+      if (ic) {
+        const fn = path.basename(ic)
+        for (const d of [path.join(cacheDir(), 'actors'), path.join(UI_ROOT, 'actresses')]) {
+          const p = path.join(d, fn)
+          try { if (fs.statSync(p).isFile() && !fp) fp = p } catch (_) {}
+        }
+      }
+      if (!fp) { try { const k = avaKey(rec, rec.mnid); const p = path.join(cacheDir(), 'actors', k + '.jpg'); if (fs.statSync(p).isFile()) fp = p } catch (_) {} }
+      if (!fp) continue
+      let h = ''
+      try { h = crypto.createHash('md5').update(fs.readFileSync(fp)).digest('hex') } catch (_) { continue }
+      if (!byHash.has(h)) byHash.set(h, [])
+      byHash.get(h).push(rec)
+    }
+    for (const g of byHash.values()) {
+      if (g.length < 2) continue
+      const names = [...new Set(g.map(r => r.name).filter(Boolean))]
+      if (names.length < 2) continue
+      g.sort((a, b) => scoreOf(b) - scoreOf(a))
+      const keep = g[0]
+      for (const r of g.slice(1)) if (r.name && r.name !== keep.name) mergePair(r.name, keep.name, '头像相同')
+    }
+    /* ---------- ③ 合并：JavDB 演员 id 相同 ---------- */
+    const byJdb = new Map()
+    for (const nm of libNames) {
+      const j = JC[nm] || {}
+      const f = FIX[nm] || fixByNorm.get(AT_NORM(nm)) || {}
+      const id = String(j.id || f.id || '').trim()
+      if (!id) continue
+      if (!byJdb.has(id)) byJdb.set(id, [])
+      byJdb.get(id).push(nm)
+    }
+    for (const names of byJdb.values()) {
+      const uniq = [...new Set(names)].filter(n => n)
+      if (uniq.length < 2) continue
+      const recs = uniq.map(n => libRec.get(n)).filter(Boolean)
+      if (recs.length < 2) continue
+      recs.sort((a, b) => scoreOf(b) - scoreOf(a))
+      for (const r of recs.slice(1)) if (r.name !== recs[0].name) mergePair(r.name, recs[0].name, 'JavDB 同 id')
+    }
+    /* 合并表更新后重建 name → rec 索引（让后续资料落到保留记录上） */
+    const mmap = acMergeMapServer(map)
+    const normToRec = new Map()
+    for (const r of R) { if (r && r.name) { const n = AT_NORM(r.name); if (n && !normToRec.has(n)) normToRec.set(n, r) } }
+    const finalRecOf = nm => {
+      let r = libRec.get(nm)
+      if (!r) return null
+      const m = mmap.get(AT_NORM(r.name))
+      if (m) { const kr = normToRec.get(m); if (kr) return kr }
+      return r
+    }
+    /* ---------- ④ 候选组 + 维基百科核验合并 / 供补全 ---------- */
+    const missingProfNames = []
+    for (const nm of libNames) {
+      const r = finalRecOf(nm)
+      if (!r) { missingProfNames.push(nm); continue }
+      const t = tidy[r.name] || {}
+      if (!(r.birthday || t.birthday || r.height || t.height || r.cup || t.cup || r.breast || t.breast || r.place || t.place)) missingProfNames.push(nm)
+    }
+    const missingAvaNames = []
+    for (const nm of libNames) {
+      const r = finalRecOf(nm)
+      if (!r) { missingAvaNames.push(nm); continue }
+      const t = tidy[r.name] || {}
+      if (!atIconFileExists(r) && !(t.icon && atIconFileExists({ icon: t.icon }))) missingAvaNames.push(nm)
+    }
+    /* 候选重名组（别名 = 别人的主名） */
+    const keySets = new Map(), primMap = new Map(), recsActive = new Set()
+    for (const r of R) {
+      if (!r || !r.name) continue
+      const ks = new Set()
+      const add = n => { const v = AT_NORM(n); if (v) ks.add(v) }
+      add(r.name); add(r.mcanon); add(r.name_ja); add(r.name_zh); add(r.name_en)
+      ;(Array.isArray(r.alias) ? r.alias : []).forEach(add)
+      keySets.set(r, ks); primMap.set(r, AT_NORM(r.name))
+    }
+    for (const r of recLibCount.keys()) recsActive.add(r)
+    const candNames = new Set(missingProfNames.concat(missingAvaNames, orphanNames))
+    for (const r of recsActive) { candNames.add(r.name); (r.alias || []).forEach(x => candNames.add(x)) }
+    /* 只把「疑似重名组」与缺资料/缺头像的名字送去维基，控制请求量 */
+    const owner = new Map(); const parent = new Map()
+    const find = x => { while (parent.get(x) !== x) { parent.set(x, parent.get(parent.get(x))); x = parent.get(x) } return x }
+    for (const r of recsActive) parent.set(r, r)
+    for (const [r, ks] of keySets) {
+      if (!parent.has(r)) continue
+      for (const k of ks) {
+        const o = owner.get(k)
+        if (!o) { owner.set(k, r); continue }
+        if (o === r || !parent.has(o)) continue
+        if (k === primMap.get(o) || k === primMap.get(r)) {
+          const a = find(o), b = find(r); if (a !== b) parent.set(a, b)
+        }
+      }
+    }
+    const groupsMap = new Map()
+    for (const r of recsActive) { const root = find(r); if (!groupsMap.has(root)) groupsMap.set(root, []); groupsMap.get(root).push(r) }
+    const dupGroups = []
+    for (const g of groupsMap.values()) {
+      if (g.length < 2 || g.length > 6) continue
+      if (!g.every(r => { const n = String(r.name || ''); return n.length >= 2 && n.length <= 14 && !/\d/.test(n) && !/[。！？…、，,；;：:「」『』【】～~]/.test(n) })) continue
+      dupGroups.push(g)
+    }
+    dupGroups.slice(0, 80).forEach(g => g.forEach(r => candNames.add(r.name)))
+    const wikiTitles = [...candNames].filter(n => /[\u3040-\u30ff\u4e00-\u9fff]/.test(n)).slice(0, 600)
+    atLog('维基百科查询 ' + wikiTitles.length + ' 个名字（疑似重名组 ' + dupGroups.length + ' 组）')
+    ATIDY.phase = '维基百科核验与补全'
+    const wiki = await atWikiBatch(wikiTitles)
+    const wikiPageOf = (name) => {
+      const n = String(name || '')
+      const r = wiki.redirect.get(n)
+      if (r && wiki.pages.has(r)) return wiki.pages.get(r)
+      if (wiki.pages.has(n)) return wiki.pages.get(n)
+      // 也尝试全角/半角/假名归一后的标题匹配
+      const nn = AT_NORM(n)
+      for (const [t, p] of wiki.pages) if (AT_NORM(t) === nn) return p
+      return null
+    }
+    /* 维基核验：重定向 / 別名 / 首段别名 指向另一条 → 合并 */
+    for (const g of dupGroups) {
+      if (ATIDY.stop) break
+      const info = g.map(r => ({ r, page: wikiPageOf(r.name) }))
+      const valid = info.filter(x => x.page && atParseWiki(x.page.wikitext).isAV)
+      // 同一维基页面（重定向后标题一致）→ 同一人
+      for (let i = 0; i < valid.length; i++) for (let j = i + 1; j < valid.length; j++) {
+        if (valid[i].page.title === valid[j].page.title) {
+          const keep = scoreOf(valid[i].r) >= scoreOf(valid[j].r) ? valid[i].r : valid[j].r
+          const drop = keep === valid[i].r ? valid[j].r : valid[i].r
+          mergePair(drop.name, keep.name, '维基百科同条目 ' + valid[i].page.title)
+        }
+      }
+      for (const x of valid) {
+        const wp = atParseWiki(x.page.wikitext)
+        const names = [...wp.aliases]
+        const intro = cleanWikiIntro(x.page.wikitext)
+        for (const y of g) {
+          if (y === x.r) continue
+          const yn = String(y.name || '').replace(/[（(].*?[）)]/g, '').trim()
+          if (!yn) continue
+          if ((names.includes(yn) || names.includes(String(y.name))) || intro.includes(yn)) {
+            const keep = scoreOf(x.r) >= scoreOf(y) ? x.r : y
+            const drop = keep === x.r ? y : x.r
+            mergePair(drop.name, keep.name, '维基百科別名/首段')
+          }
+        }
+      }
+    }
+    /* 维基页面里別名命中的库内另一演员 → 合并（例如 花沢ひまり → 木下ひまり）
+     * 只允许与「记录正名」严格相等，且别名必须含假名/汉字（排除 MAI/さゆり 这类
+     * 英文名或旧艺名造成的同名误合并）。 */
+    const recStrict = new Map()
+    const addStrict = (k, r) => { const n = AT_NORM(k); if (n && n.length >= 2 && !recStrict.has(n)) recStrict.set(n, r) }
+    for (const r of R) { if (!r) continue; addStrict(r.name, r); addStrict(r.name_ja, r); addStrict(r.mcanon, r) }
+    for (const [title, p] of wiki.pages) {
+      const wp = atParseWiki(p.wikitext)
+      if (!wp.isAV) continue
+      const recOfTitle = recStrict.get(AT_NORM(title))
+      if (!recOfTitle) continue
+      for (const al of wp.aliases) {
+        if (!/[\u3040-\u30ff\u3400-\u9fff]/.test(al)) continue
+        const rr = recStrict.get(AT_NORM(al))
+        if (rr && rr !== recOfTitle && rr.name && recOfTitle.name) {
+          const keep = scoreOf(recOfTitle) >= scoreOf(rr) ? recOfTitle : rr
+          const drop = keep === recOfTitle ? rr : recOfTitle
+          mergePair(drop.name, keep.name, '维基百科別名 ' + title)
+        }
+      }
+    }
+    writeMerge(map)
+    atLog('合并完成：新增 ' + ATIDY.merged + ' 条，累计 ' + Object.keys(map).length + ' 条')
+    /* ---------- ⑤ 补资料 + 补头像 ---------- */
+    ATIDY.phase = '补全资料与头像'
+    ATIDY.total = libNames.length; ATIDY.done = 0
+    const getFix = nm => FIX[nm] || fixByNorm.get(AT_NORM(nm)) || {}
+    const FORMAT_FIELD = {
+      birthday: v => String(v || '').trim(),
+      height: v => { const m = String(v || '').match(/\d+(\.\d+)?/); return m ? m[0] + 'cm' : '' },
+      breast: v => { const m = String(v || '').match(/\d+(\.\d+)?/); return m ? m[0] + 'cm' : '' },
+      waist: v => { const m = String(v || '').match(/\d+(\.\d+)?/); return m ? m[0] + 'cm' : '' },
+      hip: v => { const m = String(v || '').match(/\d+(\.\d+)?/); return m ? m[0] + 'cm' : '' },
+      cup: v => { const m = String(v || '').match(/[A-Za-z]/); return m ? m[0].toUpperCase() : '' },
+      place: v => String(v || '').trim(),
+      agency: v => String(v || '').trim(),
+      period: v => String(v || '').trim(),
+      debut: v => String(v || '').trim(),
+      hobby: v => String(v || '').trim(),
+      blood: v => String(v || '').trim(),
+      shoe: v => { const m = String(v || '').match(/\d+(\.\d+)?/); return m ? m[0] + 'cm' : '' },
+      furi: v => String(v || '').trim()
+    }
+    const fixToFields = f => {
+      const o = {}
+      if (!f) return o
+      const put = (k, v) => { const fn = FORMAT_FIELD[k]; const x = fn ? fn(v) : String(v || '').trim(); if (x) o[k] = x }
+      put('birthday', f.birthday); put('height', f.height)
+      put('breast', f.bust != null ? f.bust : f.breast)
+      put('waist', f.waist); put('hip', f.hips != null ? f.hips : f.hip)
+      put('cup', f.cup); put('blood', f.blood || f.blood_type); put('place', f.birthplace || f.place)
+      if (f.height) o.height = FORMAT_FIELD.height(f.height)
+      return o
+    }
+    let exDirty = false, tidyDirty = false
+    const ensureExtra = (name, patch) => {
+      let rec = ex.find(x => x && x.name === name)
+      if (!rec) {
+        const lid = 'lo' + crypto.createHash('sha1').update(String(name)).digest('hex').slice(0, 12)
+        rec = { uid: 'local', lid, name, name_ja: name, videoCount: 0 }
+        ex.push(rec); exDirty = true
+      }
+      let ch = false
+      for (const k of Object.keys(patch)) {
+        const v = patch[k]
+        if (v == null || v === '' || (Array.isArray(v) && !v.length)) continue
+        if (k === 'icon') { if (patch.icon && patch.icon !== rec.icon) { rec.icon = patch.icon; ch = true } continue }
+        if (k === 'aliases') {
+          const arr = Array.isArray(rec.alias) ? rec.alias.slice() : []
+          let added = false
+          for (const x of v) if (x && !arr.includes(x) && x !== name) { arr.push(x); added = true }
+          if (added) { rec.alias = arr; ch = true }
+          continue
+        }
+        if (!rec[k]) { rec[k] = v; ch = true }
+      }
+      if (ch) exDirty = true
+      return rec
+    }
+    for (let idx = 0; idx < libNames.length; idx++) {
+      if (ATIDY.stop) break
+      const nm = libNames[idx]
+      ATIDY.done = idx + 1
+      const rec = finalRecOf(nm)
+      const tkey = rec ? rec.name : nm
+      const cur = tidy[tkey] || {}
+      const patch = {}
+      const gained = new Set()
+      const tryField = (k, v) => {
+        if (!v || v == null) return
+        if (k === 'aliases') {
+          const baseAlias = (rec && Array.isArray(rec.alias) ? rec.alias : [])
+          const merged = Array.from(new Set(baseAlias.concat(Array.isArray(cur.alias) ? cur.alias : [], v))).filter(x => x && x !== tkey)
+          if (merged.length !== baseAlias.length) { patch.alias = merged; gained.add('alias') }
+          return
+        }
+        const base = (rec && rec[k]) || cur[k]
+        if (base) return
+        patch[k] = v; gained.add(k)
+      }
+      const f = getFix(nm) || getFix(rec && rec.name) || {}
+      const j = JC[nm] || JC[rec && rec.name] || {}
+      const jid = String(j.id || f.id || '').trim()
+      const af = jid ? afById.get(jid) : null
+      const wp = wikiPageOf(rec ? rec.name : nm)
+      let wfields = null, wparse = null
+      if (wp) {
+        wparse = atParseWiki(wp.wikitext)
+        if (wparse.isAV) {
+          const tname = AT_NORM(wp.title)
+          const strict = rec ? true : (tname === AT_NORM(nm))
+          if (strict) wfields = wparse.fields
+        }
+      }
+      if (rec) {
+        const ff = fixToFields(f)
+        const aff = fixToFields(af)
+        const sources = [ff, aff, wfields || {}]
+        for (const k of ['birthday', 'height', 'breast', 'waist', 'hip', 'cup', 'blood', 'place', 'agency', 'period', 'debut', 'hobby', 'shoe', 'furi']) {
+          for (const src of sources) { if (src && src[k]) { tryField(k, src[k]); break } }
+        }
+        if (wparse && wparse.isAV && wparse.aliases.length) tryField('aliases', wparse.aliases)
+        const aliasF = Array.isArray(f.alias) ? f.alias : (typeof f.alias === 'string' ? f.alias.split(/[，,、]/).map(s => s.trim()) : [])
+        const jAlias = String(j.name || '');
+        if (aliasF.length) tryField('aliases', aliasF.filter(x => x && x !== tkey))
+        if (gained.size) {
+          tidy[tkey] = Object.assign({}, cur, patch, { alias: (patch.alias || cur.alias) })
+          ATIDY.profiles++; tidyDirty = true
+        }
+        /* 头像 */
+        const curIconNow = cur.icon || rec.icon || ''
+        const curIconOk = !!curIconNow && atIconPathOk(curIconNow)
+        /* 锁定（用户手工选/传过）= 自动整理不再碰头像 */
+        if (!curIconOk && !(rec.iconLocked || cur.iconLocked)) {
+          const key = avaKey(rec, rec.mnid)
+          let icon = ''
+          // a) cache/actors/<key>.jpg 已有文件（名册 icon 空着）
+          try { if (fs.statSync(path.join(cacheDir(), 'actors', key + '.jpg')).isFile()) icon = '/actresses/' + key + '.jpg' } catch (_) {}
+          // b) cache/male/avatars_jdb/<jid>.jpg 本地文件 → 复制
+          if (!icon && jid) {
+            const src = path.join(cacheDir(), 'male', 'avatars_jdb', jid + '.jpg')
+            try { if (fs.statSync(src).isFile()) { const buf = fs.readFileSync(src); const sv = atSaveAvatar(key, buf); if (sv) icon = sv } } catch (_) {}
+            if (!icon) { const buf = await atFetchImgBuf(atJdbAvatarUrl(jid), 'https://javdb.com/'); if (buf) { const sv = atSaveAvatar(key, buf); if (sv) icon = sv } }
+          }
+          // c) actress_fix 头像地址 / mnid 头像
+          if (!icon && f.avatar_url) { const buf = await atFetchImgBuf(f.avatar_url, 'https://javdb.com/'); if (buf) { const sv = atSaveAvatar(key, buf); if (sv) icon = sv } }
+          // d) 维基页面图
+          if (!icon && wp && wp.thumb) { const buf = await atFetchImgBuf(wp.thumb, 'https://ja.wikipedia.org/'); if (buf) { const sv = atSaveAvatar(key, buf); if (sv) icon = sv } }
+          // e) relay 头像（按 mnid）
+          if (!icon && rec.mnid) {
+            try { const rb = await relayBuf('avatars/' + String(rec.mnid).replace(/\D/g, '') + '.jpg', 9000); if (atIsImgBuf(rb)) { const sv = atSaveAvatar(key, rb); if (sv) icon = sv } } catch (_) {}
+          }
+          if (icon) {
+            tidy[tkey] = Object.assign({}, tidy[tkey] || cur, patch, { icon })
+            ATIDY.avatars++; tidyDirty = true
+            atLog('补头像：' + tkey)
+          }
+        }
+      } else {
+        /* 孤儿演员（名册里没有）：尽量从 JavDB 补资料 + 头像，写进附加名册 */
+        const ff = fixToFields(f)
+        const aff = fixToFields(af)
+        const wpf = wfields || {}
+        const exPatch = {}
+        for (const k of ['birthday', 'height', 'breast', 'waist', 'hip', 'cup', 'blood', 'place', 'agency', 'period', 'debut', 'hobby', 'shoe', 'furi']) {
+          for (const src of [ff, aff, wpf]) { if (src && src[k]) { exPatch[k] = src[k]; break } }
+        }
+        if (wparse && wparse.isAV && wparse.aliases.length) exPatch.aliases = wparse.aliases
+        const key = 'lo' + crypto.createHash('sha1').update(String(nm)).digest('hex').slice(0, 12)
+        let icon = ''
+        const jid2 = String(j.id || f.id || '').trim()
+        if (jid2) {
+          const src = path.join(cacheDir(), 'male', 'avatars_jdb', jid2 + '.jpg')
+          try { if (fs.statSync(src).isFile()) icon = atSaveAvatar(key, fs.readFileSync(src)) } catch (_) {}
+          if (!icon) { const buf = await atFetchImgBuf(atJdbAvatarUrl(jid2), 'https://javdb.com/'); if (buf) icon = atSaveAvatar(key, buf) }
+        }
+        if (!icon && f.avatar_url) { const buf = await atFetchImgBuf(f.avatar_url, 'https://javdb.com/'); if (buf) icon = atSaveAvatar(key, buf) }
+        if (!icon && wp && wp.thumb && AT_NORM(wp.title) === AT_NORM(nm)) { const buf = await atFetchImgBuf(wp.thumb, 'https://ja.wikipedia.org/'); if (buf) icon = atSaveAvatar(key, buf) }
+        if (icon) exPatch.icon = icon
+        if (icon || Object.keys(exPatch).some(k => k !== 'aliases' && k !== 'icon')) {
+          const haveAny = exPatch.icon || exPatch.birthday || exPatch.height || exPatch.cup || exPatch.breast || exPatch.place
+          if (haveAny) {
+            if (exPatch.icon) ATIDY.avatars++
+            if (exPatch.birthday || exPatch.height || exPatch.cup || exPatch.breast || exPatch.place) ATIDY.profiles++
+            ensureExtra(nm, exPatch)
+          }
+        }
+      }
+      if (idx % 80 === 0) { writeTidy(tidy); if (exDirty) writeExtraRoster(ex) }
+      if (idx % 250 === 0) await new Promise(s => setTimeout(s, 20))
+    }
+    writeTidy(tidy)
+    if (exDirty) writeExtraRoster(ex)
+    writeMerge(map)
+    ROSTER_MERGE.key = ''  // 让 /actresses.json 重新合并
+    ATIDY.phase = '完成'
+    atLog('整理完成：合并 ' + ATIDY.merged + ' 条，补资料 ' + ATIDY.profiles + ' 位，补头像 ' + ATIDY.avatars + ' 位')
+  } catch (e) {
+    ATIDY.error = String((e && e.message) || e)
+    atLog('出错：' + ATIDY.error)
+  } finally {
+    ATIDY.running = false
+    ATIDY.finishedAt = Date.now()
+  }
+}
+/* 服务端版本：把合并表解析成 Map<norm(drop), norm(keep)>（与前端 acMergeMap 同口径） */
+function acMergeMapServer(raw) {
+  const step = new Map()
+  for (const k of Object.keys(raw || {})) {
+    const a = AT_NORM(k), b = AT_NORM(raw[k])
+    if (a && b && a !== b) step.set(a, b)
+  }
+  const out = new Map()
+  for (const k of step.keys()) {
+    let cur = k, hops = 0; const seen = new Set([k])
+    while (step.has(cur) && hops++ < 8) { cur = step.get(cur); if (seen.has(cur)) break; seen.add(cur) }
+    if (cur !== k) out.set(k, cur)
+  }
+  return out
+}
+function cleanWikiIntro(wt) {
+  return String(wt || '').replace(/\{\{[^{}]*\}\}/g, ' ').replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
+    .replace(/\[\[([^\]]+)\]\]/g, '$1').replace(/<[^>]+>/g, ' ').replace(/'{2,}/g, '').slice(0, 500)
+}
+
 async function handleActorApi(req, res, p) {
   const body = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+  /* 订阅 / 线上数据源已于 2026-12-13 整体下线；这些路径统一回标准 JSON，避免前端解析 "Not Found" 抛错。 */
+  if (p === '/api/subscriptions' || p === '/api/subscriptions/feed' || p.startsWith('/api/online/')) {
+    return json(res, { ok: false, offline: true, error: '订阅与线上数据源功能已下线' })
+  }
+  /* MDCX 离线番号库：查询/统计（验证兜底数据是否命中；将来手动补条也可用） */
+  if (p === '/api/mdcx/lookup') {
+    const code = norm(new URL(req.url, 'http://x').searchParams.get('code') || '')
+    const map = mdcxTitleMap()
+    return json(res, { ok: true, total: Object.keys(map).length, code, title: code ? (map[code] || '') : '' })
+  }
   if (p === '/api/config') {
     if (req.method === 'GET') return json(res, {
       proxy: CFG.proxy || '', proxyEnabled: CFG.proxyEnabled !== false,
@@ -12376,189 +15690,6 @@ async function handleActorApi(req, res, p) {
     return json(res, { ok: true, kind, id, on, favorites: f })
   }
   /* ---------- 订阅单（本地增删改；线上数据只读，不动 NAS） ---------- */
-  if (p === '/api/subscriptions') {
-    const subs = () => Array.isArray(CFG.subscriptions) ? CFG.subscriptions : []
-    if (req.method === 'GET') {
-      const oc = onlineCfg()
-      /* 本地写法反查：同一 JavDB 代号在库里的写法可能和线上官方名不同
-       * （「新井リマ」vs 官方「新井莉麻」、「坂道みる」vs「坂道美琉」），
-       * 把库内所有指向同一代号的名字一并带回去 —— 女优页 / 女优列表才能认出「已订阅」。 */
-      /* ⚠ 变量名不能叫 subs —— 外层 const subs 是「取订阅数组」的函数，
-       *    同名 let 会在同一作用域里触发 TDZ（Cannot access 'subs' before initialization）。 */
-      let subsOut = subs()
-      try {
-        const M = jdbCodeMap(), byCode = {}
-        for (const k of Object.keys(M)) {
-          const id = (M[k] || {}).id
-          if (!id) continue
-          ;(byCode[id] = byCode[id] || []).push(k)
-        }
-        subsOut = subsOut.map(s => {
-          const locals = (s.kind === 'actor' && s.actorId && byCode[s.actorId]) ? byCode[s.actorId].slice(0, 20) : []
-          return locals.length ? Object.assign({}, s, { locals }) : s
-        })
-      } catch (_) {}
-      return json(res, {
-        /* online 必须带 reachable / probe：订阅页页头那个「JavDB 通不通」的小方块只读这里，
-         * 少了这两个字段它会永远显示「不通」。探测不在这里发（太慢），读 JDB_PROBE 缓存；
-         * 一次都没探过时退化为「JDB_LINE_OK 非空 = 至少有一条线路成功过」。 */
-        ok: true, subs: subsOut,
-        online: { enabled: oc.enabled, lines: oc.lines, active: JDB_LINE_OK,
-          reachable: JDB_PROBE.at ? JDB_PROBE.reachable : !!JDB_LINE_OK,
-          probe: JDB_PROBE.probe || [], at: JDB_PROBE.at || 0, error: JDB_PROBE.error || '' },
-        full: Object.assign({ on: subsFullOn() }, SUB_FULL),     // 全量入库开关 + 当前进度（前端订阅页展示）
-        blacklist: Array.isArray(CFG.subBlacklist) ? CFG.subBlacklist : []   // P1b：取消订阅后自动进这里，避免被重新订阅
-      })
-    }
-    const action = String(body.action || '')
-    const list = subs().slice()
-    if (action === 'add') {
-      /* maker = 片商：没有专属作品端点，和 series 一样走 v2/search 关键词匹配 */
-      const kind = ['actor', 'series', 'maker', 'code', 'rank'].includes(body.kind) ? body.kind : 'actor'
-      /* 榜单订阅：对象不是「名字」而是「哪个榜 + 前几名」，名字自动生成（如「日榜 Top10」）。
-       * 用户仍可自己填名字覆盖（比如「想追的周榜前五」）。 */
-      const board = kind === 'rank' ? (['day', 'week', 'month'].includes(body.board) ? body.board : 'day') : ''
-      const topN = kind === 'rank' ? rankTopN(body.topN) : 0
-      let name = String(body.name || '').trim()
-      if (kind === 'rank' && !name) name = rankSubName(board, topN)
-      const query = String(body.query || name).trim()
-      if (!name) return json(res, { ok: false, error: '请填写订阅对象' })
-      /* 女优订阅锁人三级跳（onlineActorSmartResolve）：
-       * ① JavDB 代号/链接（如 A5yq）→ ② 库内代号缓存按名字命中 → ③ 退回普通名字订阅。
-       * 命中 → 订阅名统一成线上官方主名 + 记下 actorId，全量抓取按 id 锁人。 */
-      let actorId = ''
-      let viaCode = false
-      let hit = null
-      if (kind === 'actor') {
-        hit = await onlineActorSmartResolve(String(body.actorId || '').trim() || name).catch(() => null)
-        if (hit) { actorId = hit.code; name = hit.actor.name; viaCode = true }
-      }
-      if (list.some(x => (actorId && x.actorId === actorId) || (x.kind === kind && String(x.name) === name))) return json(res, { ok: true, subs: list, dup: true })
-      /* P1b：被「取消订阅」时会进黑名单，避免重复订阅同一条（例如未来支持父订阅/分享码导入后，删了又回来） */
-      const bl0 = Array.isArray(CFG.subBlacklist) ? CFG.subBlacklist : []
-      const bk1 = actorId ? 'actor:' + actorId : null
-      /* 榜单用「rank:{榜}」做 key 而不是名字：名字里带 TopN，改了人数就会被当成另一条订阅 */
-      const bk2 = kind === 'rank' ? 'rank:' + board : kind + ':' + name.trim().toLowerCase()
-      if (bl0.some(b => (bk1 && b.key === bk1) || b.key === bk2)) {
-        return json(res, { ok: false, blacklisted: true, error: '这条在「不再订阅」名单里，无法重复添加（去「我的订阅」底部移出名单即可）' })
-      }
-      const rec = {
-        id: 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-        kind, name, query: viaCode ? name : query, actorId,
-        board: kind === 'rank' ? board : '', topN,
-        videosCount: viaCode ? (Number(((hit || {}).actor || {}).videos_count) || 0) : 0,
-        quality: String(body.quality || ''), requireSub: !!body.requireSub, requireUncensored: !!body.requireUncensored,
-        minSizeMb: Number(body.minSizeMb) || 0, maxSizeMb: Number(body.maxSizeMb) || 0,
-        /* 订阅规则（对标 Byte-Muse 的 limit_date + DEFAULT_FILTER）：
-         *   limitDate 只追该日期之后发行的；include/exclude 关键词（逗号分隔）；minMagnets 最少磁力数。
-         *   注：requireSub / requireUncensored 是早就有的字段，这次才真正接上过滤（见 subFilterOk）。 */
-        limitDate: String(body.limitDate || '').trim().slice(0, 10),
-        include: String(body.include || '').trim().slice(0, 200),
-        exclude: String(body.exclude || '').trim().slice(0, 200),
-        minMagnets: Number(body.minMagnets) || 0,
-        autoIngest: !!body.autoIngest,      // 自动入库：默认关。开了才会把该订阅的线上新作自动刮进离线数据
-        autoDl: body.autoDl ? '1' : '',     // 订阅自动下载到 115：默认关。开了且该订阅下确有新作刮完，会把最佳磁力推到 115 离线下载（还需全局总开关）
-        note: String(body.note || '').slice(0, 300),
-        active: true, createdAt: new Date().toISOString(), lastCheckedAt: ''
-      }
-      list.push(rec); CFG.subscriptions = list; writeCfg(); SUB_FEED = { at: 0, data: null }
-      /* 订阅女优 + 开关开着 → 立刻去线上把她的全部作品翻页拉全，排队刮进离线数据（不等订阅页刷新） */
-      const fullGrab = kind === 'actor' && subsFullOn()
-      if (fullGrab) subsFullRun(rec).catch(() => {})
-      return json(res, { ok: true, subs: list, added: rec, fullGrab })
-    }
-    if (action === 'remove') {
-      const id = String(body.id || '')
-      const target = list.find(x => x.id === id)
-      if (!target) return json(res, { ok: true, subs: CFG.subscriptions })
-      /* P1b：取消订阅同时进黑名单，避免被（未来的）父订阅 / 导入重新拉回来 */
-      const bl = Array.isArray(CFG.subBlacklist) ? CFG.subBlacklist.slice() : []
-      const bk = (target.kind === 'actor' && target.actorId) ? 'actor:' + target.actorId
-        : (target.kind === 'rank' && target.board) ? 'rank:' + target.board
-          : target.kind + ':' + String(target.name || '').trim().toLowerCase()
-      if (!bl.some(b => b.key === bk)) bl.push({ key: bk, kind: target.kind, name: target.name, actorId: target.actorId || '', at: new Date().toISOString() })
-      CFG.subBlacklist = bl
-      CFG.subscriptions = list.filter(x => x.id !== id)
-      writeCfg(); SUB_FEED = { at: 0, data: null }
-      return json(res, { ok: true, subs: CFG.subscriptions, blacklisted: target.name })
-    }
-    /* P1b：黑名单管理 */
-    if (action === 'blacklist-remove') {
-      const key = String(body.key || '')
-      CFG.subBlacklist = (Array.isArray(CFG.subBlacklist) ? CFG.subBlacklist : []).filter(b => b.key !== key)
-      writeCfg()
-      return json(res, { ok: true, blacklist: CFG.subBlacklist })
-    }
-    if (action === 'blacklist-clear') {
-      CFG.subBlacklist = []
-      writeCfg()
-      return json(res, { ok: true, blacklist: [] })
-    }
-    /* P1a：立即触发一次订阅检查（计入自动调度，会重置下次检查时间） */
-    if (action === 'check-now') {
-      const r = await subCheckRun()
-      return json(res, r)
-    }
-    if (action === 'toggle') {
-      const id = String(body.id || '')
-      CFG.subscriptions = list.map(x => x.id === id ? Object.assign({}, x, { active: !(x.active !== false) }) : x)
-      writeCfg(); SUB_FEED = { at: 0, data: null }
-      return json(res, { ok: true, subs: CFG.subscriptions })
-    }
-    if (action === 'update') {
-      const id = String(body.id || '')
-      const patch = {}
-      if (body.kind !== undefined && ['actor', 'series', 'maker', 'code', 'rank'].includes(body.kind)) patch.kind = body.kind
-      /* 榜单订阅改「哪个榜 / 前几名」：没同时给新名字 → 名字跟着重新生成（如 日榜 Top10 → 周榜 Top5） */
-      const curRec = list.find(x => x.id === id) || {}
-      if ((patch.kind || curRec.kind) === 'rank') {
-        if (body.board !== undefined && ['day', 'week', 'month'].includes(body.board)) patch.board = body.board
-        if (body.topN !== undefined) patch.topN = rankTopN(body.topN)
-        if ((patch.board || patch.topN) && body.name === undefined) {
-          patch.name = rankSubName(patch.board || curRec.board || 'day', patch.topN || curRec.topN || 10)
-          patch.query = patch.name
-        }
-      }
-      ;['name', 'query', 'quality', 'note'].forEach(k => { if (body[k] !== undefined) patch[k] = String(body[k]) })
-      /* 编辑女优订阅时把名字换成 JavDB 代号/链接（或库内已回填过代号的名字）→ 按 id 锁人。
-       * ⚠ 名字改成非代号时必须**清空** actorId —— 残留旧代号会让全量抓取按旧人锁定，
-       * 而搜索词又来自新名字，两拨人的作品会混在一起（实测踩过：A5yq 改成三上悠亜后代号没清）。 */
-      if ((patch.kind || (list.find(x => x.id === id) || {}).kind) === 'actor' && patch.name !== undefined) {
-        const hit2 = await onlineActorSmartResolve(patch.name).catch(() => null)
-        if (hit2) {
-          patch.name = hit2.actor.name
-          patch.actorId = hit2.code
-          if (body.query === undefined) patch.query = patch.name
-          patch.videosCount = Number(hit2.actor.videos_count) || 0
-        } else {
-          patch.actorId = ''
-          patch.videosCount = 0
-        }
-      }
-      ;['requireSub', 'requireUncensored', 'autoIngest'].forEach(k => { if (body[k] !== undefined) patch[k] = !!body[k] })
-      if (body.autoDl !== undefined) patch.autoDl = body.autoDl ? '1' : ''   // 订阅自动下载到 115 的开关（字符串 '1' / 空）
-      ;['minSizeMb', 'maxSizeMb'].forEach(k => { if (body[k] !== undefined) patch[k] = Number(body[k]) || 0 })
-      /* 订阅规则（起始日期 / 关键词 / 最少磁力）—— 全部留空即恢复「全放行」 */
-      ;['include', 'exclude'].forEach(k => { if (body[k] !== undefined) patch[k] = String(body[k]).trim().slice(0, 200) })
-      if (body.limitDate !== undefined) patch.limitDate = String(body.limitDate).trim().slice(0, 10)
-      if (body.minMagnets !== undefined) patch.minMagnets = Number(body.minMagnets) || 0
-      CFG.subscriptions = list.map(x => x.id === id ? Object.assign({}, x, patch) : x)
-      writeCfg(); SUB_FEED = { at: 0, data: null }
-      return json(res, { ok: true, subs: CFG.subscriptions })
-    }
-    /* 手动对一个「已订阅」的女优补全全部作品（开关是自动触发，这条是补课入口） */
-    if (action === 'full') {
-      const id = String(body.id || '')
-      const s = list.find(x => x.id === id)
-      if (!s) return json(res, { ok: false, error: '订阅不存在' })
-      if (s.kind !== 'actor') return json(res, { ok: false, error: '只有「女优」订阅支持全量拉取' })
-      if (SUB_FULL.running) return json(res, { ok: false, error: '已有全量任务在跑：' + (SUB_FULL.name || '') })
-      subsFullRun(s, { dry: !!body.dry }).catch(() => {})
-      return json(res, { ok: true, started: true, name: s.name, dry: !!body.dry })
-    }
-    if (action === 'feed-reset') { SUB_FEED = { at: 0, data: null }; return json(res, { ok: true }) }
-    return json(res, { ok: false, error: '未知操作：' + action })
-  }
   /* 库内女优 JavDB 代号：GET 查 map+进度；POST start/stop/clear/one（one = 单个即时补查） */
   if (p === '/api/jdbcodes') {
     if (req.method === 'GET') return json(res, { ok: true, map: jdbCodeMap(), status: JDBCODE })
@@ -12664,11 +15795,6 @@ async function handleActorApi(req, res, p) {
     return json(res, { ok: false, error: '未知操作：' + act })
   }
   /* 订阅 → 线上新作（线上有、本机没有的） */
-  if (p === '/api/subscriptions/feed') {
-    const force = new URL(req.url, 'http://x').searchParams.get('refresh') === '1'
-    try { return json(res, await subsFeed(force)) }
-    catch (e) { return json(res, { ok: false, error: e.message, items: [], subs: [], stats: { subs: 0, active: 0, fresh: 0, local: 0 } }) }
-  }
   /* ---------- 线上数据源（JavDB 国内直连）只读代理 ---------- */
   /* 逐条线路探一次「最新入库」，成功即记 JDB_LINE_OK（后续请求优先复用）。
    * 结果缓存进 JDB_PROBE：订阅页的 GET /api/subscriptions 不发探测（慢），直接读这份缓存回答「通不通」。 */
@@ -12690,28 +15816,6 @@ async function handleActorApi(req, res, p) {
     const error = reachable ? '' : ((probe[0] && (probe[0].error || ('HTTP ' + probe[0].status))) || '线路均不可用')
     JDB_PROBE = { at: Date.now(), sig: JSON.stringify(lines || []), probe: probe.slice(), reachable, error, stats: JDB_PROBE.stats || null }
     return JDB_PROBE
-  }
-  if (p === '/api/online/status') {
-    const c = onlineCfg()
-    const out = { ok: true, enabled: c.enabled, lines: c.lines, img: c.img, active: JDB_LINE_OK }
-    if (!c.enabled) return json(res, out)
-    const qs = new URL(req.url, 'http://x').searchParams
-    const force = qs.get('refresh') === '1'
-    if (qs.get('warm') === '1') console.log('[status] 启动预热探线路（用户还没进订阅页）')
-    const sig = JSON.stringify(c.lines || [])
-    const hit = !force && JDB_PROBE.at && JDB_PROBE.sig === sig && Date.now() - JDB_PROBE.at < JDB_PROBE_TTL
-    const pr = hit ? JDB_PROBE : await jdbProbeLines(c.lines)
-    out.probe = pr.probe
-    out.reachable = pr.reachable
-    out.error = pr.error
-    out.cached = !!hit
-    if (out.reachable) {
-      /* 缓存命中就直接用上次的线上总量：那又是一次线上请求，没必要为了一个数字重发 */
-      if (hit) out.stats = JDB_PROBE.stats || null
-      else { try { out.stats = (((await onlineGet('v1/movies/latest?filter_by=magnets&limit=24&page=1&sort_by=update&type=all')) || {}).data || {}).pagination || null } catch (_) {} }
-    }
-    if (!hit) JDB_PROBE.stats = out.stats || null
-    return json(res, out)
   }
   /* 前端用的路径词汇 → JavDB 端点：
    *   path=latest            → /api/v1/movies/latest（最新入库）
@@ -12738,197 +15842,20 @@ async function handleActorApi(req, res, p) {
   }
   /* 名字叫 direct 更名副其实：这只是「前端 → 本机 server → JavDB 国内直连线路」的本地只读中转，
    * server 出网固定直连（onlineGet 纯 fetch，不走代理隧道），/api/online/proxy 旧名保留兼容 */
-  if (p === '/api/online/proxy' || p === '/api/online/direct') {
-    const q = new URL(req.url, 'http://x')
-    const rel = onlineAllowedPath(q.searchParams.get('path') || 'latest')
-    if (!rel) return json(res, { ok: false, error: '不允许的线上路径' })
-    const full = mapOnlinePath(rel, q.searchParams.get('q') || '')
-    try {
-      const j = await onlineGet(full)
-      return json(res, { ok: true, data: (j && j.data !== undefined) ? j.data : j })
-    } catch (e) { return json(res, { ok: false, error: e.message }) }
-  }
   /* 线上详情 / 评论：给「订阅里点进来的线上影片」与详情页评论区用（像客户端一样看影评）。
    * 评论 = JavDB v1/movies/{id}/reviews，按番号先搜一次拿到线上 id。
    * 注意：这个端点是「最热影评预览」，一次固定只回 6 条 —— page / limit / per_page / offset /
    * last_id / p / current 等分页参数全试过，翻页一律拿不到更多（page≥2 返回空数组）。所以
    * total 用详情里的 reviews_count（真实总条数），前端如实标成「最热 6 条 · 共 N 条」。 */
-  if (p === '/api/online/detail' || p === '/api/online/reviews') {
-    const q = new URL(req.url, 'http://x')
-    const code = String(q.searchParams.get('code') || '').trim()
-    if (!code) return json(res, { ok: false, error: '缺少番号' })
-    try {
-      const s = await onlineScrapeSource(code)
-      if (!s) return json(res, { ok: false, error: '线上搜不到「' + code + '」' })
-      if (p === '/api/online/detail') return json(res, { ok: true, code, onlineId: s.onlineId, movie: s })
-      const pg = Math.max(1, parseInt(q.searchParams.get('page') || '1', 10) || 1)
-      const j = await onlineGet('v1/movies/' + s.onlineId + '/reviews?page=' + pg)
-      const list = (((j || {}).data || {}).reviews || []).map(x => ({
-        id: x.id, user: x.username || '', watched: Number(x.watched_count) || 0,
-        status: x.status_title || '', score: Number(x.score) || 0,
-        content: x.content || '', likes: Number(x.likes_count) || 0, at: x.created_at || ''
-      }))
-      return json(res, { ok: true, code, page: pg, reviews: list, total: s.reviewsCount || 0, score: s.score || '', onlineId: s.onlineId })
-    } catch (e) { return json(res, { ok: false, error: e.message }) }
-  }
   /* 线上榜单：kind=latest（最近更新，可换排序/类型/翻页）
    *           kind=ranking（官方排行榜，type=0~3 × period=daily/weekly/monthly/yearly） */
-  if (p === '/api/online/board') {
-    const q = new URL(req.url, 'http://x')
-    const kind = String(q.searchParams.get('kind') || 'latest')
-    try {
-      if (kind === 'ranking' || kind === 'top250') {
-        const r = await boardRanking(q.searchParams.get('type'), q.searchParams.get('period'))
-        if (!r.movies.length) return json(res, { ok: false, error: '官方榜单拉取失败：线上线路不可用或返回为空' })
-        return json(res, Object.assign({ ok: true, kind: 'ranking', total: r.movies.length, meta: BOARD_META }, r))
-      }
-      const r = await boardLatest(q.searchParams.get('sort'), parseInt(q.searchParams.get('page') || '1', 10) || 1, q.searchParams.get('type'), q.searchParams.get('filter'))
-      return json(res, Object.assign({ ok: true, kind: 'latest', sorts: BOARD_SORTS, meta: BOARD_META }, r))
-    } catch (e) { return json(res, { ok: false, error: e.message }) }
-  }
-  if (p === '/api/online/config') {
-    const view = c => ({ ok: true, enabled: c.enabled, lines: c.lines, img: c.img, active: JDB_LINE_OK })
-    if (req.method === 'GET') return json(res, view(onlineCfg()))
-    const o = Object.assign({}, (CFG.online && typeof CFG.online === 'object') ? CFG.online : {})
-    if ('enabled' in body) o.enabled = !!body.enabled
-    if ('lines' in body) {
-      const arr = String(Array.isArray(body.lines) ? body.lines.join('\n') : (body.lines || ''))
-        .split(/[\s,]+/).map(s => s.trim().replace(/\/+$/, '')).filter(Boolean)
-      for (const b of arr) if (!/^https?:\/\/[\w.-]+(:\d+)?$/.test(b)) return json(res, { ok: false, error: '线路地址格式应为 https://host' })
-      o.lines = arr
-      JDB_LINE_OK = ''
-    }
-    if ('img' in body) {
-      const b = String(body.img || '').trim().replace(/\/+$/, '')
-      if (b && !/^https?:\/\/[\w.-]+(:\d+)?$/.test(b)) return json(res, { ok: false, error: '图片源地址格式应为 https://host' })
-      o.img = b
-    }
-    delete o.base; delete o.key                      // 旧版 db_online 配置残留，清掉
-    CFG.online = o; writeCfg(); SUB_FEED = { at: 0, data: null }
-    return json(res, view(onlineCfg()))
-  }
-  if (p === '/api/online/playlines') {
-    if (req.method === 'GET') return json(res, { ok: true, lines: playLinesCfg() })
-    const arr = Array.isArray(body && body.lines) ? body.lines : []
-    const out = []
-    for (const x of arr) {
-      const n = String(x.n || '').trim(), u = String(x.u || '').trim(), act = String(x.act || '').trim()
-      if (!n && !u && !act) continue
-      if (u) {
-        if (!/^https?:\/\//i.test(u)) return json(res, { ok: false, error: 'URL 必须以 http(s):// 开头：' + u })
-        if (!/\{CODE\}|\{LCODE\}|\{code\}|\{lcode\}/.test(u)) return json(res, { ok: false, error: 'URL 必须含 {CODE} 占位符（或用 act 走应用内播放）：' + u })
-      }
-      out.push({ n, u, d: String(x.d || '').trim(), act, on: x.on !== false })
-    }
-    CFG.playlines = out; writeCfg()
-    return json(res, { ok: true, lines: out })
-  }
   /* ---------- JavDB 线上搜索（独立搜索模块用）：v2/search 逐页代理 ----------
    * 完整对齐 JavDB app 搜索参数：movie_type（all/0有码/1无码/2欧美/3FC2/4动漫）、
    * movie_sort_by（relevance/release/update/score）、movie_filter_by（all/can_play/magnets/subtitle/single）、limit。 */
-  if (p === '/api/online/search') {
-    const uq = new URL(req.url, 'http://x')
-    const qs = String((body && body.q) || uq.searchParams.get('q') || '').trim()
-    const pg = Math.max(1, parseInt((body && body.page) || uq.searchParams.get('page') || '1', 10) || 1)
-    const mt = ['all', '0', '1', '2', '3', '4'].includes(String((body && body.movie_type) || uq.searchParams.get('movie_type') || 'all')) ? String((body && body.movie_type) || uq.searchParams.get('movie_type') || 'all') : 'all'
-    const msb = ['relevance', 'release', 'update', 'score'].includes(String((body && body.movie_sort_by) || uq.searchParams.get('movie_sort_by') || 'relevance')) ? String((body && body.movie_sort_by) || uq.searchParams.get('movie_sort_by') || 'relevance') : 'relevance'
-    const mfb = ['all', 'can_play', 'magnets', 'subtitle', 'single'].includes(String((body && body.movie_filter_by) || uq.searchParams.get('movie_filter_by') || 'all')) ? String((body && body.movie_filter_by) || uq.searchParams.get('movie_filter_by') || 'all') : 'all'
-    const lim = [10, 20, 24, 48].includes(parseInt((body && body.limit) || uq.searchParams.get('limit') || '24', 10)) ? parseInt((body && body.limit) || uq.searchParams.get('limit') || '24', 10) : 24
-    /* app 搜索页的类型页签：影片 / 演员 / 系列 / 片商（非影片类型同一 v2/search，只换 type） */
-    const ty = ['movie', 'actor', 'series', 'maker'].includes(String((body && body.type) || uq.searchParams.get('type') || 'movie')) ? String((body && body.type) || uq.searchParams.get('type') || 'movie') : 'movie'
-    if (!qs) return json(res, { ok: false, error: '请输入搜索关键词（番号 / 片名 / 女优 / 系列 / 片商）' })
-    try {
-      if (ty !== 'movie') {
-        const j2 = await onlineGet('v2/search?q=' + encodeURIComponent(qs) + '&type=' + ty + '&page=' + pg)
-        const d2 = (j2 || {}).data || {}
-        const actors = (d2.actors || []).map(a => ({ id: a.id || '', name: a.name || a.name_zht || '', nameZht: a.name_zht || '', otherName: a.other_name || '', avatar: a.avatar_url || '', videos: (a.videos_count != null ? a.videos_count : ''), uncensored: !!a.uncensored })).filter(a => a.id)
-        const series = (d2.series || []).map(s => ({ id: s.id || '', name: s.name || '', videos: (s.videos_count != null ? s.videos_count : '') })).filter(s => s.id)
-        const makers = (d2.makers || []).map(m => ({ id: m.id || '', name: m.name || '', videos: (m.videos_count != null ? m.videos_count : '') })).filter(m => m.id)
-        return json(res, { ok: true, q: qs, type: ty, page: pg, movies: [], actors, series, makers,
-          total: actors.length + series.length + makers.length })
-      }
-      /* 聚合翻页：上游每页硬上限 24 且不给总数（v2/search 响应只有 current_page+movies）。
-       * 这里把上游 2 页合并成本地 1 页（48 个），再用第 3 个上游页探测「还有没有下一页」——
-       * 翻页条的最后一页判定从此是真实的，不再靠「本页不满」猜。 */
-      const UP = 24
-      const upUrl = p => 'v2/search?q=' + encodeURIComponent(qs) + '&from_recent=false&type=movie&movie_type=' + mt +
-        '&movie_sort_by=' + msb + '&movie_filter_by=' + mfb + '&page=' + p + '&limit=' + UP
-      const up1 = onlineGet(upUrl(pg * 2 - 1))
-      const up2 = onlineGet(upUrl(pg * 2))
-      const up3 = onlineGet(upUrl(pg * 2 + 1)).catch(() => null)   // 探测页：失败按没有下一页处理
-      const j1 = await up1, j2 = await up2, j3 = await up3
-      const seenM = new Set(), movies = []
-      for (const src of [j1, j2]) for (const m of (((src || {}).data || {}).movies || [])) {
-        const it = {
-          id: m.id || '', code: m.number || m.code || '', title: m.title || m.origin_title || '',
-          thumb: m.thumb_url || '', cover: m.cover_url || '',
-          date: m.release_date || '', duration: Number(m.duration) || 0,
-          score: m.score || '', magnets: Number(m.magnets_count || m.magnet_count) || 0,
-          hasSub: !!(m.has_cnsub || m.has_subtitle), canPlay: !!m.can_play, maker: m.maker_name || ''
-        }
-        if (!it.code && !it.title) continue
-        if (it.id && seenM.has(it.id)) continue
-        if (it.id) seenM.add(it.id)
-        movies.push(it)
-      }
-      /* 搜索同时会带出女优/系列/片商联想——女优结果可直接点进 JavDB 女优页 */
-      const seenA = new Set(), actors = []
-      for (const src of [j1, j2]) for (const a of (((src || {}).data || {}).actors || [])) {
-        if (!a.id || seenA.has(a.id)) continue
-        seenA.add(a.id)
-        actors.push({
-          id: a.id || '', name: a.name || a.name_zht || '', nameZht: a.name_zht || '', otherName: a.other_name || '',
-          avatar: a.avatar_url || '', videos: (a.videos_count != null ? a.videos_count : '')
-        })
-      }
-      return json(res, { ok: true, q: qs, type: 'movie', page: pg, perPage: UP * 2, movies, actors,
-        total: 0, hasMore: ((((j3 || {}).data || {}).movies || []).length > 0) })
-    } catch (e) { return json(res, { ok: false, error: e.message }) }
-  }
   /* ---------- JavDB 女优详情页（复刻 app 女优页）：v1/actors/{id} ----------
    * 支持直接传 id（搜索结果里点进来）或按名字解析（本地女优页「全部作品」按钮进来）。
    * 返回 profile（头像/别名/生日/身高/三围/社交账号/作品数）+ names（按命中率排序的搜索候选名，
    * 作品列表走 v2/search 名字搜索——站方 app 同款做法，没有独立的女优作品端点）。 */
-  if (p === '/api/online/actor') {
-    const uq = new URL(req.url, 'http://x')
-    const aid = String((body && body.id) || uq.searchParams.get('id') || '').trim()
-    const aname = String((body && body.name) || uq.searchParams.get('name') || '').trim()
-    if (!aid && !aname) return json(res, { ok: false, error: '缺少女优 id 或名字' })
-    try {
-      let id = aid
-      if (!id) {
-        /* ⚠ 用 onlineActorExact，不用 onlineActorFind（2026-10-13）：
-         * 后者原先兜底返回搜索结果第一条，实测 21% 的名字会因此锁到**另一个人**，
-         * 于是「▣ JavDB 女优页」列出来的是那个人的全部作品。exact 认不出就明确报错，不猜。 */
-        const hit = await onlineActorExact(aname).catch(() => null)
-        if (!hit || !hit.id) return json(res, { ok: false, error: '线上没有找到这位女优（试试她的日文原名；或在订阅里直接贴她的 JavDB 女优页链接）' })
-        id = hit.id
-      }
-      const j = await onlineGet('v1/actors/' + encodeURIComponent(id))
-      const d = ((j || {}).data || {})
-      const a = d.actor || {}
-      /* share_info 形如「深田えいみ\nhttps://javdb580.com/actors/E26vd」——网页版链接可当资料页兜底入口 */
-      const webUrl = (String(d.share_info || '').match(/https?:\/\/\S+\/actors\/\S+/) || [''])[0]
-      const names = []
-      for (const n of [a.name, a.name_zht, a.other_name].concat(String(a.other_name || '').split(/[,，、]/))) {
-        const s = String(n || '').trim()
-        if (s && !names.includes(s)) names.push(s)
-      }
-      return json(res, {
-        ok: true,
-        actor: {
-          id: a.id || id, name: a.name || aname || '', nameZht: a.name_zht || '', otherName: a.other_name || '',
-          avatar: a.avatar_url || '', birthday: a.birthday || '', age: a.age || '', bloodType: a.blood_type || '',
-          height: a.height || '', bust: a.bust || '', cup: a.cup || '', waist: a.waist || '', hips: a.hips || '',
-          birthplace: a.birthplace || '', twitter: a.twitter_id || '', instagram: a.instagram_id || '',
-          videosCount: a.videos_count != null ? a.videos_count : ''
-        },
-        names,
-        tags: (d.tags || []).map(t => ({ name: t.name || '', count: Number(t.videos_count) || 0 })).filter(t => t.name),
-        webUrl
-      })
-    } catch (e) { return json(res, { ok: false, error: e.message }) }
-  }
   /* ---------- 女优作品列表（网页版演员页）：唯一能给「全部作品」的来源 ----------
    * 背景：app API 根本没有「女优作品」端点 —— v1/movies/latest 的 actor_id / actor_ids /
    * filter_by=actor 等参数全被静默忽略（实测带与不带返回逐字节相同），v2/search 只按标题
@@ -12936,22 +15863,6 @@ async function handleActorApi(req, res, p) {
    * 网页版演员页 /actors/{id} 才有完整分页（每页 40 部 + 页脚总页数）。
    * 参数：page（≥1）、sort_type（0 发行日期倒序 / 1 评分 / 2 热度 / 3 想看 / 4 看过）、
    *       t（筛选：p 可播放 / s 单体作品 / d 含磁链 / c 含字幕；留空 = 全部）。 */
-  if (p === '/api/online/actor_movies') {
-    const uq = new URL(req.url, 'http://x')
-    const id = String((body && body.id) || uq.searchParams.get('id') || '').trim()
-    const pg = Math.max(1, parseInt((body && body.page) || uq.searchParams.get('page') || '1', 10) || 1)
-    const _st = String((body && body.sort_type) || uq.searchParams.get('sort_type') || '0')
-    const st = ['0', '1', '2', '3', '4'].includes(_st) ? _st : '0'
-    const _tf = String((body && body.t) || uq.searchParams.get('t') || '').trim()
-    const tf = ['', 'p', 's', 'd', 'c'].includes(_tf) ? _tf : ''
-    if (!/^[A-Za-z0-9]{3,16}$/.test(id)) return json(res, { ok: false, error: '女优 id 不合法' })
-    try {
-      const parsed = await jdbActorMoviesPage(id, pg, st, tf)
-      return json(res, Object.assign({ ok: true, id, page: pg, sortType: st, t: tf }, parsed))
-    } catch (e) {
-      return json(res, { ok: false, error: '演员页抓取失败：' + ((e && e.message) || '未知错误') })
-    }
-  }
   /* ---------- JavDB 目录页（复刻 app「演员」「片商」「系列」tab）：v1/actors|makers|series ----------
    * 目录 = 大全式翻页（type: 0有码 1无码 all）；带 q 时走 v2/search 对应类型。
    * 片商/系列没有专属作品端点（实测 maker_id 会被 v1/movies/latest 静默忽略），作品列表用名字搜索兜底。 */
@@ -13018,64 +15929,7 @@ async function handleActorApi(req, res, p) {
     try { addDisk(cacheDir()) } catch (_) {}
     return json(res, { ok: true, disks, roots: { media: LIBS.slice(), cache: cacheDir() } })
   }
-  if (p === '/api/online/dirs') {
-    const uq = new URL(req.url, 'http://x')
-    const kindRaw = String(uq.searchParams.get('kind') || 'actors').toLowerCase()
-    const kind = ['actors', 'makers', 'series'].includes(kindRaw) ? kindRaw : 'actors'
-    const ty = ['0', '1', 'all'].includes(String(uq.searchParams.get('type') || 'all')) ? String(uq.searchParams.get('type') || 'all') : 'all'
-    const pg = Math.max(1, parseInt(uq.searchParams.get('page') || '1', 10) || 1)
-    const qs = String(uq.searchParams.get('q') || '').trim()
-    try {
-      /* 聚合翻页：上游目录每页很小（actors 实测只有 10 条/页）且不给总数（v1/* 响应无 pagination.total）。
-       * 同 search：上游 2 页合并成本地 1 页，第 3 页探测 hasMore，翻页条末页判定真实。 */
-      const singular = kind === 'actors' ? 'actor' : (kind === 'series' ? 'series' : 'maker')
-      /* 上游坑：v1/makers 不认 type=all（500），片商的「全部」回落成有码 */
-      const tySend = (kind === 'makers' && ty === 'all') ? '0' : ty
-      const UP = 24
-      const upDir = p => qs
-        ? onlineGet('v2/search?q=' + encodeURIComponent(qs) + '&type=' + singular + '&page=' + p)
-        : onlineGet('v1/' + kind + '?type=' + tySend + '&page=' + p)
-      const j1 = await upDir(pg * 2 - 1), j2 = await upDir(pg * 2), j3 = await upDir(pg * 2 + 1).catch(() => null)
-      let list = [], hasMore = false
-      for (const [idx, j] of [j1, j2].entries()) {
-        const d = (j || {}).data || {}
-        const raw = d[kind] || []
-        list = list.concat(raw)
-        if (idx === 1) {
-          const d3 = (j3 || {}).data || {}
-          hasMore = (d3[kind] || []).length > 0
-        }
-      }
-      const seen = new Set(); const items = []
-      for (const x of list) {
-        if (!x.id || seen.has(x.id)) continue
-        seen.add(x.id)
-        items.push(kind === 'actors'
-          ? { id: x.id || '', name: x.name || x.name_zht || '', nameZht: x.name_zht || '', otherName: x.other_name || '', avatar: x.avatar_url || '', videos: (x.videos_count != null ? x.videos_count : ''), uncensored: !!x.uncensored }
-          : { id: x.id || '', name: x.name || '', videos: (x.videos_count != null ? x.videos_count : '') })
-      }
-      const total = ((((j1 || {}).data || {}).pagination || {}).total) || 0
-      return json(res, { ok: true, kind, type: ty, page: pg, q: qs, items, total, hasMore })
-    } catch (e) { return json(res, { ok: false, error: e.message }) }
-  }
   /* ---------- 片商 / 系列详情：v1/makers/{id} | v1/series/{id}（share_info 里带网页版链接） ---------- */
-  if (p === '/api/online/entity') {
-    const uq = new URL(req.url, 'http://x')
-    const kindRaw = String(uq.searchParams.get('kind') || '').toLowerCase()
-    const kind = ['maker', 'series'].includes(kindRaw) ? kindRaw : ''
-    const eid = String(uq.searchParams.get('id') || '').trim()
-    if (!kind || !eid) return json(res, { ok: false, error: '缺少 kind 或 id' })
-    try {
-      /* 复数化特判：v1 端点里 maker→makers，但 series 本身就是复数——
-       * 直接 kind+'s' 会拼出 v1/seriess/{id}（404），三条线路全挂，报错文案还只报最后一条线路，极具迷惑性 */
-      const path = kind === 'series' ? 'series' : kind + 's'
-      const j = await onlineGet('v1/' + path + '/' + encodeURIComponent(eid))
-      const d = ((j || {}).data || {})
-      const x = d[kind] || {}
-      const webUrl = (String(d.share_info || '').match(new RegExp('https?://\\S+/' + path + '/\\S+')) || [''])[0]
-      return json(res, { ok: true, kind, id: x.id || eid, name: x.name || '', videos: (x.videos_count != null ? x.videos_count : ''), webUrl })
-    } catch (e) { return json(res, { ok: false, error: e.message }) }
-  }
   /* ================= 社区：AV资讯 / 短评广场 / 关联清单 / 系列海报推荐 =================
    * 给订阅页新增的「推荐 / AV资讯 / 看短评 / 清单」大 tab、以及影片详情页底部的「关联清单」
    * 折叠区提供数据。上游仍是同一套 JavDB 国内直连线路（onlineGet），不加任何第三方依赖：
@@ -13152,161 +16006,9 @@ async function handleActorApi(req, res, p) {
     return s.replace(/(<p>\s*<\/p>|<br\s*\/?>\s*(?=<p>))/gi, '').trim()
   }
   /* ---------- AV 资讯：列表 + 正文 ---------- */
-  if (p === '/api/online/news') {
-    const uq = new URL(req.url, 'http://x')
-    const pg = Math.max(1, parseInt(uq.searchParams.get('page') || '1', 10) || 1)
-    const cat = String(uq.searchParams.get('cat') || '').trim()          // 空 = 全部；也支持按分类名过滤
-    try {
-      const cachePos = 'news:' + pg
-      let items = await commCache(cachePos, COMM_TTL.news, async () => {
-        const j = await onlineGet('v1/articles?page=' + pg)
-        const list = (((j || {}).data || {}).articles || [])
-        return list.map(a => ({
-          id: a.id || '', title: String(a.title || '').trim(), cover: a.cover_url || '',
-          author: ((a.author || {}).name) || '', category: ((a.category || {}).name) || '', at: a.released_at || '',
-          /* 列表封面同样要过本机代理（CDN 图加密），服务端就地改写，前端拿到的就是可直用的地址 */
-          coverProxy: a.cover_url ? ('/api/online/image?u=' + encodeURIComponent(a.cover_url)) : ''
-        })).filter(x => x.id && x.title)
-      })
-      if (cat) items = items.filter(x => x.category === cat)
-      /* 分类 list：第 1 页是固定取的（页内可能全属同一分类），用它做分类栏基准，再并上本页出现的 */
-      let cats = items.map(x => x.category).filter(Boolean)
-      if (pg !== 1) {
-        try {
-          const first = await commCache('news:1', COMM_TTL.news, async () => {
-            const j = await onlineGet('v1/articles?page=1')
-            return ((((j || {}).data || {}).articles) || []).map(a => ((a.category || {}).name) || '')
-          })
-          cats = cats.concat(first.filter(Boolean))
-        } catch (_) { }
-      }
-      return json(res, { ok: true, page: pg, items, cats: Array.from(new Set(cats)) })
-    } catch (e) { return json(res, { ok: false, error: e.message }) }
-  }
-  if (p === '/api/online/news_detail') {
-    const uq = new URL(req.url, 'http://x')
-    const id = String(uq.searchParams.get('id') || '').trim()
-    if (!id) return json(res, { ok: false, error: '缺少资讯 id' })
-    try {
-      const d = await commCache('newsBody:' + id, COMM_TTL.newsBody, async () => {
-        const j = await onlineGet('v1/articles/' + encodeURIComponent(id))
-        const x = ((j || {}).data || {})
-        /* 正文里的图多为 c0.jdbstatic.com（本机直连不通），上游 image_domain 给了可直连的镜像
-         * （tp.spfcas.com/<bucket>/），先整域替换再交给 newsCleanHtml 过滤 */
-        const imgDom = String(x.image_domain || '').replace(/\/+$/, '')
-        let rawHtml = String(x.content || '')
-        if (imgDom) rawHtml = rawHtml.replace(/https?:\/\/[a-z0-9.-]*jdbstatic\.com\//gi, imgDom + '/')
-        return {
-          id, title: x.title || '', cover: x.cover_url ? ('/api/online/image?u=' + encodeURIComponent(x.cover_url)) : '',
-          author: ((x.author || {}).name) || '', category: ((x.category || {}).name) || '', at: x.released_at || '',
-          origin: x.origin_name || '', originUrl: x.origin_url || '', html: newsCleanHtml(rawHtml)
-        }
-      })
-      return json(res, { ok: true, item: d })
-    } catch (e) { return json(res, { ok: false, error: e.message }) }
-  }
   /* ---------- 影片关联清单（详情页底部折叠区）：关联影片 / 主演其他作品 / 同系列 ---------- */
-  if (p === '/api/online/related') {
-    const uq = new URL(req.url, 'http://x')
-    const code = String(uq.searchParams.get('code') || '').trim()
-    if (!code) return json(res, { ok: false, error: '缺少番号' })
-    try {
-      const out = await commCache('rel:' + code, COMM_TTL.rel, async () => {
-        const s = await onlineScrapeSource(code)
-        if (!s) throw new Error('线上搜不到「' + code + '」')
-        const j = await onlineGet('v2/movies/' + s.onlineId)
-        const m = (((j || {}).data || {}).movie) || {}
-        const norm = arr => (arr || []).map(x => ({
-          id: x.id || '', number: x.number || '', title: x.title || '',
-          thumb: x.thumb_url || '', cover: x.cover_url || jdbCoverBig(x.thumb_url) || x.thumb_url || x.small_thumb_url || ''
-        })).filter(x => x.id && (x.thumb || x.cover))
-        const groups = []
-        const rel = norm(m.relative_movies)
-        if (rel.length) groups.push({ key: 'relative', label: '关联影片', desc: '看过这部片的人也在看', items: rel })
-        const actorNames = (m.actors || []).map(a => (a && (a.name || a.name_zht)) || (typeof a === 'string' ? a : '')).filter(Boolean)
-        const am = norm(m.actor_movies)
-        if (am.length) groups.push({ key: 'actors', label: (actorNames[0] ? actorNames[0] + ' 的作品' : '主演作品'), desc: actorNames.join(' · ') || '同主演的其它作品', items: am })
-        /* 同系列：上游没有 series/{id}/movies 端点，用系列名回搜一次（top=s.onlineId 的候选里排序近似） */
-        const sn = m.series_name || ''
-        if (sn) {
-          try {
-            const q = await onlineGet('v2/search?q=' + encodeURIComponent(sn) + '&type=movie&page=1')
-            const ms = (((q || {}).data || {}).movies || [])
-              .filter(x => x.id !== s.onlineId)
-              .map(x => ({ id: x.id || '', number: x.number || '', title: x.title || '', thumb: x.thumb_url || '', cover: x.cover_url || jdbCoverBig(x.thumb_url) || x.thumb_url || '' }))
-              .slice(0, 18)
-            if (ms.length) groups.push({ key: 'series', label: '系列 «' + sn + '»', desc: '同一系列的作品', items: ms })
-          } catch (_) { /* 系列回搜失败不影响其它组 */ }
-        }
-        return { code, onlineId: s.onlineId, title: m.title || '', score: m.score || '', groups }
-      })
-      return json(res, { ok: true, items: out.groups, meta: { code: out.code, onlineId: out.onlineId, title: out.title, score: out.score } })
-    } catch (e) { return json(res, { ok: false, error: e.message }) }
-  }
   /* ---------- 短评广场：全站最新/最热的短评流（每部Ranking影片抽取 posinstanits 条，聚合去重） ---------- */
-  if (p === '/api/online/revstream') {
-    const uq = new URL(req.url, 'http://x')
-    const sort = String(uq.searchParams.get('sort') || 'hot').toLowerCase() === 'new' ? 'new' : 'hot'
-    const tp = String(uq.searchParams.get('type') || '0')
-    const pd = String(uq.searchParams.get('period') || 'weekly')
-    try {
-      const items = await commCache('rev:' + sort + ':' + tp + ':' + pd, COMM_TTL.rev, async () => {
-        const rk = await onlineGet('v1/rankings?type=' + encodeURIComponent(tp) + '&period=' + encodeURIComponent(pd))
-        /* 10 部并发足够铺满 40 条上限 —— 再多只是白等上游（每部都是一次评论请求），响应时间反而被拖长 */
-        const movies = (((rk || {}).data || {}).movies || []).slice(0, 10)
-        const pool = []
-        const seen = new Set()
-        await Promise.all(movies.map(async mv => {
-          if (!mv || !mv.id) return
-          let j = null
-          try { j = await onlineGet('v1/movies/' + mv.id + '/reviews?page=1') } catch (_) { return }
-          const rs = (((j || {}).data || {}).reviews || [])
-          for (const r of rs) {
-            const clean = reviewClean(r.content)
-            if (!clean) continue                                        // 广告 / 纯磁力 / 刷赞口水文 → 丢
-            const key = (r.username || '') + '|' + clean.slice(0, 24)
-            if (seen.has(key)) continue
-            seen.add(key)
-            pool.push({
-              id: r.id || '', user: r.username || '', score: Number(r.score) || 0,
-              status: r.status_title || '', watched: Number(r.watched_count) || 0,
-              content: clean, likes: Number(r.likes_count) || 0, at: r.created_at || '',
-              code: mv.number || '', onlineId: mv.id || '',
-              cover: mv.cover_url || jdbCoverBig(mv.thumb_url) || mv.thumb_url || '',
-              thumb: mv.thumb_url || ''
-            })
-          }
-        }))
-        pool.sort((a, b) => sort === 'new'
-          ? (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0)
-          : (b.likes - a.likes) || ((Date.parse(b.at) || 0) - (Date.parse(a.at) || 0)))
-        return pool.slice(0, 40)
-      })
-      return json(res, { ok: true, sort, items })
-    } catch (e) { return json(res, { ok: false, error: e.message }) }
-  }
   /* ---------- 系列海报推荐：热门系列 × 三联封面（给「推荐」tab 顶部的系列横滑用） ---------- */
-  if (p === '/api/online/series_rec') {
-    const uq = new URL(req.url, 'http://x')
-    const ty = ['0', '1', 'all'].includes(String(uq.searchParams.get('type') || '0')) ? String(uq.searchParams.get('type') || '0') : '0'
-    try {
-      const items = await commCache('srec:' + ty, COMM_TTL.srec, async () => {
-        const j = await onlineGet('v1/series?type=' + encodeURIComponent(ty === 'all' ? '0' : ty) + '&page=1')
-        const list = (((j || {}).data || {}).series || []).slice(0, 12)
-        const out = await Promise.all(list.map(async s => {
-          let covers = []
-          try {
-            const q = await onlineGet('v2/search?q=' + encodeURIComponent(s.name || '') + '&type=movie&page=1')
-            covers = (((q || {}).data || {}).movies || []).slice(0, 3)
-              .map(x => x.cover_url || jdbCoverBig(x.thumb_url) || x.thumb_url || '').filter(Boolean)
-          } catch (_) { }
-          return { id: s.id || '', name: s.name || '', videos: Number(s.videos_count) || 0, covers }
-        }))
-        return out.filter(x => x.id && x.name && x.covers.length)
-      })
-      return json(res, { ok: true, items })
-    } catch (e) { return json(res, { ok: false, error: e.message }) }
-  }
   /* ---------- 115 离线推送 ----------
    * 配置 = cookie + savepath/cid/cidName（推送目标文件夹）+ timeout。
    * 协议走 115 网页版接口：
@@ -13436,6 +16138,25 @@ async function handleActorApi(req, res, p) {
     console.log('[115-push] 提交失败 raw=' + (r.text || '').slice(0, 300) + ' | status=' + r.status)
     return { ok: false, error: String(msg).slice(0, 200) }
   }
+  /* ---------- 115 扫码登录（新增/编辑 115 网盘来源时的「扫码登录」） ---------- */
+  if (p === '/api/115/qr/new') {
+    let r = null
+    try { r = await v115QrCreate(body.app || 'web') } catch (e) { r = { ok: false, error: (e && e.message) || '生成二维码失败' } }
+    return json(res, r)
+  }
+  if (p === '/api/115/qr/status') {
+    const sid = String(body.sid || '')
+    const s2 = V115_QR.get(sid)
+    if (!s2) return json(res, { ok: false, error: '会话已失效，请重新生成二维码' })
+    const out = { ok: true, sid, state: s2.state, msg: s2.msg || '', err: s2.err || '', app: s2.app, appName: s2.appName }
+    if (s2.state === 'done') out.cookie = s2.cookie
+    return json(res, out)
+  }
+  if (p === '/api/115/qr/cancel') {
+    const s3 = V115_QR.get(String(body.sid || ''))
+    if (s3 && (s3.state === 'waiting' || s3.state === 'scanned')) { s3.state = 'canceled'; s3.msg = '已取消' }
+    return json(res, { ok: true })
+  }
   if (p === '/api/115/config') {
     /* acct：媒体源多账号（2026-10-14）。acct=1 = 老卡（Cookie 与离线推送共用）；acct≥2 = 附加账号（CFG.pan115x）。
      * 推送账号（2026-10-15）：CFG.pan115.pushAcct，可设为任意已配置账号 —— 推送/离线任务/推送目录都跟着走该账号。 */
@@ -13445,9 +16166,9 @@ async function handleActorApi(req, res, p) {
     if (req.method === 'GET') {
       const n = qAcct()
       const c = v115Cfg(n)
-      /* 容量/会员（v115UserCached 可能还没拉过 → 空时后台补一发，下次刷新就有） */
-      let ui = v115UserCached(n)
-      if (!ui && v115Ready(n)) { v115UserInfo(false, n).catch(() => {}); ui = null }
+      /* 容量/会员（缓存过期也先返回旧值 → 后台静默刷新；只有从来没拉过才没有数据） */
+      let ui = v115UserStale(n)
+      if ((!ui || !v115UserCached(n)) && v115Ready(n)) v115UserInfo(false, n).catch(() => {})
       /* 推送账号下拉的数据源：对外账号列表（账号 1 恒在）+ 各自显示名 + 是否已有 Cookie */
       const accts = v115AcctListAll().map(a => { const cc = v115Cfg(a); return { acct: a, name: String(cc.name || '').trim() || ('115 网盘 ' + a), ready: v115Ready(a) } })
       if (n > 1) {
@@ -13641,7 +16362,7 @@ async function handleActorApi(req, res, p) {
   if (p === '/api/115/lib') {   // 状态：Cookie 是否配好 + 已添加的网盘根目录 + 收录统计（多账号：accts 数组逐账号一份）
     const c = v115Cfg(1)
     const accts = v115AcctListAll().map(n => {
-      const cx = v115Cfg(n), auth = v115AuthOf(n), ui = v115UserCached(n)
+      const cx = v115Cfg(n), auth = v115AuthOf(n), ui = v115UserStale(n)
       return {
         acct: n, key: n > 1 ? 'pan115@' + n : 'pan115',
         name: n > 1 ? (cx.name || ('115 网盘 ' + n)) : (cx.name || '115 网盘'),
@@ -13657,6 +16378,106 @@ async function handleActorApi(req, res, p) {
       throttle: v115ThrottleState(),
       blocked: v115BlockedNow() ? { remainMin: v115BlockRemain(), msg: V115_BLOCK_MSG } : null
     })
+  }
+  /* ---------- 已收录目录展开树：把「库里已有哪些文件」做成索引（2026-12-17） ----------
+   * 管理面板里展开一个已收录目录时，逐层列出子目录和视频文件，并标注每个文件「已入库 / 未入库」。
+   * 入库判定 = 当前 DATA.items（含 files[] 多盘）里 relVideo 去掉前缀后的相对路径集合。
+   * 按 DATA.generated + 条目数 + 前缀缓存，避免每次展开都遍历几千条。 */
+  const LIB_REL_IDX = new Map()
+  /* 一个 115 目录子树里的视频总数（只读目录树缓存 V115_TREE，不发任何 115 请求）。
+   * 顶层节点不在缓存里 → null（前端显示「共 ?」）；更深处个别未缓存的分支按已知部分累加，
+   * 调用方再用「已入库数」兜底，避免出现「共 0 / 已入库 1873」这种倒挂。 */
+  function v115TreeVideoTotal(acct, cid, depth) {
+    v115TreeReady()
+    if (depth > 12) return 0
+    const node = V115_TREE.get(String(acct) + '|' + String(cid))
+    if (!node || !Array.isArray(node.items)) return depth === 0 ? null : 0
+    let n = 0
+    for (const a of node.items) {
+      if (a && a[0] === 1) {
+        const c = v115TreeVideoTotal(acct, a[1], depth + 1)
+        if (c) n += c
+      } else n++
+    }
+    return n
+  }
+  function libRelIndex(pref) {
+    const items = (DATA && DATA.items) || []
+    const sig = String((DATA && DATA.generated) || 0) + '|' + items.length + '|' + String(pref || '')
+    const hit = LIB_REL_IDX.get(sig)
+    if (hit) return hit
+    const files = new Set(), dirCnt = new Map()
+    const add = rv => {
+      rv = String(rv || '')
+      if (rv.indexOf(pref) !== 0) return
+      const p = rv.slice(pref.length).replace(/^\/+/, '')
+      if (!p || files.has(p)) return
+      files.add(p)
+      const segs = p.split('/')
+      for (let i = 1; i < segs.length; i++) {
+        const d = segs.slice(0, i).join('/')
+        dirCnt.set(d, (dirCnt.get(d) || 0) + 1)
+      }
+    }
+    for (const it of items) {
+      if (!it) continue
+      if (Array.isArray(it.files) && it.files.length) {
+        for (const f of it.files) if (f) add(f.relVideo)
+        if (it.relVideo) add(it.relVideo)
+      } else add(it.relVideo)
+    }
+    const out = { files, dirCnt }
+    if (LIB_REL_IDX.size > 6) LIB_REL_IDX.clear()
+    LIB_REL_IDX.set(sig, out)
+    return out
+  }
+  if (p === '/api/115/lib/tree') {   // 已收录目录展开：列一层子目录 + 视频文件，标注入库状态（2026-12-17）
+    const q = new URL(req.url, 'http://x')
+    const cid = String(q.searchParams.get('cid') || '0').replace(/[^\d]/g, '') || '0'
+    const acct = Math.max(1, parseInt(q.searchParams.get('acct'), 10) || 1)
+    const path = String(q.searchParams.get('path') || '').replace(/^\/+|\/+$/g, '')
+    const fresh = q.searchParams.get('fresh') === '1'
+    if (!v115Cookie(acct)) return json(res, { ok: false, hasCookie: false, error: '还没有填写 115 Cookie' })
+    const roots = v115Roots(acct)
+    const under = roots.find(r => {
+      const rp = String(r.path || '').replace(/^\/+|\/+$/g, '')
+      return !rp || path === rp || path.indexOf(rp + '/') === 0
+    })
+    if (!under) return json(res, { ok: false, error: '这个目录不在已收录的媒体库目录内' })
+    try {
+      /* 默认走 10 分钟列目录快照（展开树是高频浏览动作，不该反复打 115）；「⟳ 刷新」才传 fresh=1 */
+      const items = await v115List(cid, fresh, acct)
+      const snap = V115_SNAP.get(acct + '|' + String(cid)) || null
+      const ageMin = snap && snap.t ? Math.round((Date.now() - snap.t) / 60000) : 0
+      const idx = libRelIndex(v115Pref(acct))
+      const sub = n => path ? (path + '/' + n) : n
+      const dirs = items.filter(x => x.isDir && x.id).map(x => {
+        const dpath = sub(x.name)
+        const inLib = idx.dirCnt.get(dpath) || 0
+        const tc = v115TreeVideoTotal(acct, x.id, 0)
+        /* 目录树缓存里没有这个节点（通常是大目录）时：有已入库数就先用它兜底，
+         * 一个都没有才返回 null（前端显示「共 ?」）—— 避免满屏问号。 */
+        return { cid: x.id, name: x.name, path: dpath, inLib, videos: tc == null ? (inLib || null) : Math.max(tc, inLib) }
+      }).sort((a, b) => a.name.localeCompare(b.name, 'zh'))
+      const vids = items.filter(x => !x.isDir && VIDEO_EXT.includes(extOf(x.name)))
+      const files = vids.map(x => {
+        const fp = sub(x.name)
+        return { name: x.name, size: x.size || 0, mtime: x.mtime || 0, inLib: idx.files.has(fp) }
+      }).sort((a, b) => a.name.localeCompare(b.name, 'zh'))
+      const others = items.filter(x => !x.isDir).length - vids.length
+      /* 当前目录的「共 / 已入库」都按子树递归口径，与下面每个子文件夹行保持一致 */
+      const curInLib = idx.dirCnt.get(path) || 0
+      const curVideos = Math.max(vids.length + dirs.reduce((s, d) => s + (d.videos || 0), 0), curInLib)
+      return json(res, {
+        ok: true, acct, cid, path, fresh: !!fresh, ageMin, dirs, files,
+        inLib: curInLib, videos: curVideos, videosDirect: vids.length, others: Math.max(0, others)
+      })
+    } catch (e) {
+      return json(res, {
+        ok: false, hasCookie: true, error: e.message,
+        blocked: v115BlockedNow() ? { remainMin: v115BlockRemain(), msg: V115_BLOCK_MSG } : null
+      })
+    }
   }
   if (p === '/api/115/lib/browse') {   // 浏览网盘目录（只列一层，前端逐级下钻 + 多选）
     const q = new URL(req.url, 'http://x')
@@ -13726,8 +16547,9 @@ async function handleActorApi(req, res, p) {
       c.roots = c.roots.filter(r => String(r.cid) !== cid)
     }
     const removed = before - c.roots.length
-    if (removed > 0) { writeCfg(); rescan() }
-    return json(res, { ok: true, acct, removed: removed, roots: v115Roots(acct), stats: v115Stats(acct), scanning: SCAN.running })
+    let pruned = 0
+    if (removed > 0) { writeCfg(); pruned = pruneItemsOutsideRoots(); rescan() }
+    return json(res, { ok: true, acct, removed: removed, pruned: pruned, roots: v115Roots(acct), stats: v115Stats(acct), scanning: SCAN.running })
   }
   if (p === '/api/115/lib/config') {   // 自定义直链接口模板（内置接口失效时的兜底） + 清直链缓存（body.acct 指定账号）
     const acct = Math.max(1, parseInt(body.acct, 10) || 1)
@@ -13774,18 +16596,73 @@ async function handleActorApi(req, res, p) {
         .then(() => console.log('[hev1] 补丁预热就绪：' + rel.slice(0, 90)))
         .catch(() => {})
     }
-    const hit = V115_URL.get(pn + '|' + pick)
-    if (hit && hit.exp > Date.now()) { warmHev1(hit); return json(res, { ok: true, cached: true }) }
+    /* ua：浏览器 UA（前端 navigator.userAgent）。带上后预热结果写进「浏览器 302」同一份缓存
+     * （V115_URL_UA，键含 UA），点播放时 v115Serve → v115DownURLForBrowser 直接命中 →
+     * 省掉现场换链那 1.4s；不带则保持原行为（只预热中转/hev1 用的 V115_URL）。 */
+    const bua = String(q.searchParams.get('ua') || '').trim()
+    const hostOf = u => { try { return u && u.url ? new URL(u.url).origin : '' } catch (_) { return '' } }
+    const hit = bua ? V115_URL_UA.get(pn + '|' + pick + '|' + bua) : V115_URL.get(pn + '|' + pick)
+    if (hit && hit.exp > Date.now()) { warmHev1(hit); return json(res, { ok: true, cached: true, host: hostOf(hit) }) }
     if (v115BlockedNow()) return json(res, { ok: false, why: 'blocked' })
     const now = Date.now()
     if (now - V115_PREF_LAST < 2500) return json(res, { ok: false, why: 'rate' })
     V115_PREF_LAST = now
     /* 后台预热：不等它 —— 用户可能只在详情页停 1 秒；失败就算了（真播时会再取一次并给出完整错误） */
-    v115DownURL(pick, pn, 'high')
+    const warmP = bua ? v115DownURLForBrowser(pick, pn, bua) : v115DownURL(pick, pn, 'high')
+    /* ⚠ 必须立即应答、不能等 warmP：浏览器对同一 host 只有 6 条 HTTP/1.1 连接，
+     * 之前把预热响应挂到 115 取链完成（节流时 3~25s），详情页多点几次就攒满挂起连接，
+     * 后续 /media 请求连发都发不出去 → 点播放永远黑屏。预热结果仍写缓存供 /media 302 命中。 */
+    warmP
       .then(u => { if (u && u.url) { console.log('[115] 直链预热就绪：' + rel.slice(0, 90)); warmHev1(u) } })
       .catch(e => console.log('[115] 直链预热失败：' + ((e && e.message) || e)))
     return json(res, { ok: true, warming: true })
   }
+  if (p === '/api/115/lib/diag302') {   // 诊断：115 直链是不是跟「取链时的 UA」绑定（决定 302 能不能用）
+    const rel = String((body && body.rel) || '')
+    const pick = v115PickOf(rel)
+    const pnD = (v115RelParse(rel) || { n: 1 }).n
+    if (!pick) return json(res, { ok: false, error: '这条 rel 没找到 pickcode' })
+    const out = { ok: true, pick: pick.slice(0, 3) + '***', pn: pnD }
+    const probe = async (u, ua, extra) => {
+      const _t0 = Date.now()
+      try {
+        const h = Object.assign({ Range: 'bytes=0-0', Accept: '*/*' }, extra || {})
+        if (ua) h['User-Agent'] = ua
+        const r = await fetch(u, { headers: h, redirect: 'follow', signal: AbortSignal.timeout(9000) })
+        const _th = Date.now() - _t0
+        const t = await r.text().catch(() => '')
+        try { if (r.body) r.body.cancel().catch(() => {}) } catch (_) {}
+        return { status: r.status, ms: _th, head: String(t).slice(0, 100) }
+      } catch (e) { return { status: 0, ms: Date.now() - _t0, err: e.message } }
+    }
+    /* A：115Browser UA 取链 → Chrome UA 探（= 现在线上跑的那条路，期望能通） */
+    try { const a = await v115DownURLByApi(pick, pnD, 'high'); out.A = await probe(a.url, V115_PROBE_UA) } catch (e) { out.A = { err: e.message } }
+    /* B：Chrome UA 取链 → Chrome UA 探（91 的做法） */
+    try { const b = await v115DownURLByApi(pick, pnD, 'high', V115_PROBE_UA); out.B = await probe(b.url, V115_PROBE_UA) } catch (e) { out.B = { err: e.message } }
+    /* C：A 那条链连 Cookie/Referer 一起带（对照：证明链本身是活的） */
+    try {
+      const c = await v115DownURLByApi(pick, pnD, 'high')
+      const r = await fetch(c.url, { headers: { Range: 'bytes=0-0', 'User-Agent': V115_UA, Referer: V115_ORIGIN + '/', Accept: '*/*' }, redirect: 'follow', signal: AbortSignal.timeout(9000) })
+      try { if (r.body) r.body.cancel().catch(() => {}) } catch (_) {}
+      out.C = { status: r.status }
+    } catch (e) { out.C = { err: e.message } }
+    /* D/E（2026-12-15）：用 115Browser 的 UA 取链并同 UA 探测（线上 115Browser 用户 502 的直接原因）。
+     * D 不带 cookie；E 带上 downurl 返回的 auth_cookie 再探。 */
+    try {
+      const ua115 = String((body && body.ua) || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36 115Browser/36.0.1 Chromium/125.0')
+      const d = await v115DownURLByApi(pick, pnD, 'high', ua115)
+      out.D = Object.assign({ hasCookie: !!d.cookie, cookieLen: String(d.cookie || '').length, cookieName: String(d.cookie || '').split('=')[0] }, await probe(d.url, ua115))
+      out.E = d.cookie ? await probe(d.url, ua115, { Cookie: d.cookie }) : { skip: 'no-cookie' }
+      /* F：Chrome UA 取链 → 115Browser UA 探（浏览器 302 后真实形态：不换 UA 取链，能不能直接吃） */
+      const b2 = await v115DownURLByApi(pick, pnD, 'high', V115_PROBE_UA)
+      out.F = await probe(b2.url, ua115)
+      out.F2 = b2.cookie ? await probe(b2.url, ua115, { Cookie: b2.cookie }) : { skip: 'no-cookie' }
+      /* G：115Browser UA 链 → Chrome UA 探（看 cookie 是否跟 UA 绑定） */
+      out.G = await probe(d.url, V115_PROBE_UA)
+    } catch (e) { out.D = { err: e.message } }
+    return json(res, out)
+  }
+
   /* ---------- WebDAV / 光鸭网盘「媒体库来源」----------
    * 两个来源共用 davApiRoute()：区别只有 CFG 键名（webdav/guangya）与 relVideo 前缀（dav:/ gy:/）。 */
   const davApiRoute = async (kind, p, body, res) => {
@@ -13872,9 +16749,23 @@ async function handleActorApi(req, res, p) {
       try {
         /* force=true：浏览是用户主动操作，必须看实时目录，不走 10 分钟快照 */
         const items = await davList(kind, bpath, true, n)
-        const dirs = items.filter(x => x.isDir).map(x => ({ path: x.path.replace(/^\/+/, ''), name: x.name }))
+        const idx = libRelIndex(davPref(kind, n))
+        const normP = s => String(s || '').replace(/^\/+|\/+$/g, '')
+        const dirs = items.filter(x => x.isDir).map(x => {
+          const dp = normP(x.path || (bpath ? bpath + '/' + x.name : x.name))
+          return { path: dp, name: x.name, inLib: idx.dirCnt.get(dp) || 0 }
+        }).sort((a, b) => a.name.localeCompare(b.name, 'zh'))
         const vids = items.filter(x => !x.isDir && VIDEO_EXT.includes(extOf(x.name)))
-        return json(res, { ok: true, acct: n, path: bpath, dirs, videos: vids.length, samples: vids.slice(0, 5).map(x => x.name) })
+        const files = vids.map(x => {
+          const fp = normP(x.path || (bpath ? bpath + '/' + x.name : x.name))
+          return { name: x.name, size: x.size || 0, mtime: x.mtime || 0, inLib: idx.files.has(fp) }
+        }).sort((a, b) => a.name.localeCompare(b.name, 'zh'))
+        const others = items.filter(x => !x.isDir).length - vids.length
+        return json(res, {
+          ok: true, acct: n, path: bpath, dirs, files,
+          inLib: files.filter(f => f.inLib).length, videos: vids.length, others: Math.max(0, others),
+          samples: vids.slice(0, 5).map(x => x.name)
+        })
       } catch (e) { return json(res, { ok: false, error: e.message }) }
     }
     if (p === '/api/' + kind + '/lib/add') {   // 收录目录进媒体库（body.roots=[{path,name}]，加完只重扫一次；body.acct 指定账号）
@@ -13913,8 +16804,9 @@ async function handleActorApi(req, res, p) {
       else if (Array.isArray(body.paths)) { const set = body.paths.map(normP); c.roots = c.roots.filter(r => set.indexOf(normP(r.path)) < 0) }
       else c.roots = c.roots.filter(r => normP(r.path) !== normP(body.path))
       const removed = before - c.roots.length
-      if (removed > 0) { writeCfg(); rescan() }
-      return json(res, { ok: true, acct: n, removed, roots: davRoots(kind, n), stats: davStats(kind, n), scanning: SCAN.running })
+      let pruned = 0
+      if (removed > 0) { writeCfg(); pruned = pruneItemsOutsideRoots(); rescan() }
+      return json(res, { ok: true, acct: n, removed, pruned, roots: davRoots(kind, n), stats: davStats(kind, n), scanning: SCAN.running })
     }
     /* ---------- 光鸭专有：官方接口登录（短信验证码 / 粘贴 Token）----------
      * 登录中间态存 GY_SMS（10 分钟有效）；成功后 token 落 CFG.guangya[.x]，mode='api'。
@@ -14060,17 +16952,6 @@ async function handleActorApi(req, res, p) {
   for (const dk of DAV_KINDS) {
     const hit = await davApiRoute(dk, p, body, res)
     if (hit !== null) return hit
-  }
-  if (p === '/api/online/image') {   // 线上封面/剧照直取（封面本身就在国内 CDN 上）
-    const q = new URL(req.url, 'http://x')
-    const u = q.searchParams.get('u') || ''
-    if (!u) { res.writeHead(400); return res.end('bad image path') }
-    try {
-      const r = await onlineImageGet(u)
-      const ct = /^image\//i.test(r.type || '') ? r.type : 'image/jpeg'   // 线上源有时不给 image/*，统一兜底
-      res.writeHead(200, { 'Content-Type': ct, 'Content-Length': r.buf.length, 'Cache-Control': 'public, max-age=86400' })
-      return res.end(r.buf)
-    } catch (_) { res.writeHead(404); return res.end('Not Found') }
   }
   /* ⚠ 海报墙缩略图 /thumb/<番号>/<poster|fanart> 的路由已挪到主 createServer 处理器里。
    * 原来它写在这儿（handleActorApi 内部），而 handleActorApi 只被 /api/actor|offline|import|scrape|images
@@ -14654,6 +17535,37 @@ async function handleActorApi(req, res, p) {
       return json(res, { ok: false, error: e.message })
     }
   }
+  /* 空壳演员资料补全：GET 查进度/统计，POST 触发一轮（首次要下 17MB relay 名册，耗时 1~3 分钟） */
+  if (p === '/api/actor/enrich') {
+    if (req.method === 'GET') return json(res, { ok: true, running: ENRICH.running, at: ENRICH.at, stats: ENRICH.stats })
+    ;(async () => { json(res, await actorEnrichOnce('manual')) })().catch(e => json(res, { ok: false, error: String((e && e.message) || e) }))
+    return
+  }
+  /* Gfriends 头像库：GET 看状态 / POST {reload:true} 触发一轮批量补缺（只补本地缺图且未锁定的演员） */
+  if (p === '/api/actor/gfriends') {
+    if (req.method === 'GET') return json(res, { ok: true, running: GF_BACKFILL_RUNNING, stats: GF_STATS, loaded: !!(GF_MAP || gfMapCached()) })
+    ;(async () => {
+      if (body.reload) await gfMapLoad(true)
+      json(res, await gfriendsBackfillOnce('manual'))
+    })().catch(e => json(res, { ok: false, error: String((e && e.message) || e) }))
+    return
+  }
+  /* 演员自动整理：GET 查进度 / POST {action:'start'|'stop'} */
+  if (p === '/api/actor/tidy') {
+    if (req.method === 'GET') {
+      return json(res, {
+        ok: true, running: ATIDY.running, phase: ATIDY.phase, done: ATIDY.done, total: ATIDY.total,
+        merged: ATIDY.merged, profiles: ATIDY.profiles, avatars: ATIDY.avatars,
+        startedAt: ATIDY.startedAt, finishedAt: ATIDY.finishedAt, error: ATIDY.error,
+        log: ATIDY.log.slice(-60)
+      })
+    }
+    const act = String(body.action || 'start')
+    if (act === 'stop') { ATIDY.stop = true; return json(res, { ok: true, stopping: true }) }
+    if (ATIDY.running) return json(res, { ok: true, already: true })
+    setImmediate(() => { actorTidyRun().catch(e => { ATIDY.running = false; ATIDY.error = String(e && e.message || e) }) })
+    return json(res, { ok: true, started: true })
+  }
   /* 聚合刮削：一次拿回「资料候选 + 头像候选」，前端列表选择后再保存（只读，不落盘） */
   if (p === '/api/actor/probe') {
     const name = String(body.name || '').trim()
@@ -14705,7 +17617,8 @@ async function handleActorApi(req, res, p) {
     /* 3) 图库搜头像候选（必应原图 + 谷歌缩略图） */
     if (name) {
       const q = name + ' 女優'
-      const [bing, goog] = await Promise.all([bingImageUrls(q, 10), googleImageUrls(q, 8)])
+      const [bing, goog, graph] = await Promise.all([bingImageUrls(q, 10), googleImageUrls(q, 8), graphisImageUrls(name)])
+      graph.forEach(g => pushImg(g.url, 'graphis', g.label))
       bing.forEach((u, i) => pushImg(u, 'bing', '必应 #' + (i + 1)))
       goog.forEach((u, i) => pushImg(u, 'google', '谷歌 #' + (i + 1)))
     }
@@ -14756,7 +17669,10 @@ async function handleActorApi(req, res, p) {
       for (const n of v115AcctList()) if (v115Cookie(n) && !v115UserCached(n)) {
         v115UserInfo(false, n).then(() => { SRC_CACHE.at = 0 }).catch(() => {})
       }
-      return json(res, SRC_CACHE.data)
+      /* 卡片扫描进度（2026-12-14）：/api/scan 每 1 秒在被轮询，这里也带一份快照，
+       * 进添加页/刷新卡片时不用等下一轮 tick 就能立刻画出进度。SRC_CACHE 本身照旧缓存。 */
+      const _snap = { running: !!SCAN.running, phase: SCAN.phase || '', src: SCAN.src || {} }
+      return json(res, Object.assign({}, SRC_CACHE.data, { scanSnap: _snap }))
     }
     return json(res, { ok: false, error: '只支持 GET' })
   }
@@ -14851,7 +17767,7 @@ async function handleActorApi(req, res, p) {
     const ccode = bare(code)
     const matches = []
     const seen = new Set()
-    for (const lib of LIBS) {
+    for (const lib of localWalkLibs(LIBS)) {
       for (const v of await walkAsync(lib)) {
         if (seen.has(v)) continue; seen.add(v)
         const bn = bare(baseOf(v))
@@ -15112,6 +18028,20 @@ async function handleActorApi(req, res, p) {
     return json(res, { ok: true, rec: UD[k] || null })
   }
   /* ---------- 影片库隐藏 / 恢复：刮削不到数据的条目先藏起来，设置页勾「显示已隐藏」可看回 ---------- */
+  if (p === '/api/lib/virtual-skip') {
+    /* 「不再补在线资料卡片」的番号表（2026-12-11）：媒体源目录移出媒体库时由服务端自动写入，
+     * 也可以用这里手工补/删（历史遗留的孤儿卡片）。GET = 查，POST {codes,remove} = 改。 */
+    if (req.method === 'GET') return json(res, { ok: true, codes: CFG.virtualSkip || [] })
+    const add = Array.isArray(body.codes) ? virtualSkipAdd(body.codes) : 0
+    if (Array.isArray(body.remove) && body.remove.length) {
+      const rm = new Set(body.remove.map(bare))
+      CFG.virtualSkip = (CFG.virtualSkip || []).filter(c => !rm.has(bare(c)))
+      try { writeCfg() } catch (_) {}
+    }
+    DATA_REV++      // /data.json 的 gzip 缓存要失效
+    dropSkippedVirtualFromData()   // 已经在内存里的纯资料条目也要一并摘掉
+    return json(res, { ok: true, added: add, codes: CFG.virtualSkip || [] })
+  }
   if (p === '/api/lib/hide') {
     /* 支持单个 { code } 或批量 { codes: [...] }（批量操作台用） */
     const on = body.hidden !== false && body.hidden !== 0 && body.hidden !== '0'
@@ -15169,6 +18099,7 @@ async function handleActorApi(req, res, p) {
      * 媒体库即便重新拉数据也还是旧封面）。 */
     meta.imgFix = Date.now()
     try { writeMovieCacheFile(code, meta) } catch (e) { return json(res, { ok: false, error: '元数据写入失败：' + e.message }) }
+    try { HIST_COVER.map.delete(String(code)) } catch (_) {}
     mirrorMeta(code)   // 选了「跟视频放一起」时同步平铺到番号文件夹
     patchDataItem(code)   // 内存里的库条目立刻补上 webPoster，不用等整库重扫
     /* 源图换了 → 之前那张的所有档位缩略图全部作废。
@@ -15539,6 +18470,7 @@ async function handleActorApi(req, res, p) {
       const d = offlineCodeDir(code, null)
       if (d && d.startsWith(root + path.sep) && fs.existsSync(d)) fs.rmSync(d, { recursive: true, force: true })
     } catch (_) {}
+    try { virtCacheDrop() } catch (_) {}
     const _before = SCRAPE_HIST.list.length
     SCRAPE_HIST.list = SCRAPE_HIST.list.filter(x => !(x && bare(x.code) === b))
     if (SCRAPE_HIST.list.length !== _before) {
@@ -15723,6 +18655,7 @@ async function handleActorApi(req, res, p) {
             if (d && d.startsWith(root + path.sep) && fs.existsSync(d)) fs.rmSync(d, { recursive: true, force: true })
           } catch (_) {}
         }
+        try { virtCacheDrop() } catch (_) {}
         const pos = autoIngestQueue([code], via, true)   // 返回该番号在队列里的位次（1 起），0 = 队列空
         return json(res, { ok: true, code: code, via: via, pos: pos || 1, pending: AUTO_INGEST.queue.length })
       }
@@ -15745,7 +18678,7 @@ async function handleActorApi(req, res, p) {
             /* 只删这个番号自己的文件夹，绝不越出 cache/movies */
             if (d && d.startsWith(root + path.sep) && fs.existsSync(d)) {
               const st = fs.statSync(d)
-              if (st.isDirectory()) { fs.rmSync(d, { recursive: true, force: true }); files = d }
+              if (st.isDirectory()) { fs.rmSync(d, { recursive: true, force: true }); files = d; try { virtCacheDrop() } catch (_) {} }
             }
           } catch (e) { files = null }
           /* 顺便隐藏库里的条目（视频文件不动，只是不再展示） */
@@ -15766,7 +18699,13 @@ async function handleActorApi(req, res, p) {
      * 会得到一张乱序的表（实测 09:16 / 09:15 / 09:18 / 08:30 / 06:38 / 08:32 交错），
      * 而且重刮过的旧条目会被挤出窗口。这里按 at 升序排一次再取尾部，保证「新的在前」。 */
     const ordered = SCRAPE_HIST.list.slice().sort((a, b) => (Number(a && a.at) || 0) - (Number(b && b.at) || 0))
-    return json(res, { ok: true, total: ordered.length, list: ordered.slice(-lim).reverse() })
+    const out = ordered.slice(-lim).reverse()
+    /* 带「现在到底有没有封面文件」的实时标记（供前端分「有元数据 · 无封面」） */
+    for (const h of out) {
+      if (!h || !h.ok) continue
+      try { h.hasImg = histHasCover(h.code) } catch (_) { h.hasImg = !!String(h.imgSrc || '').trim() }
+    }
+    return json(res, { ok: true, total: ordered.length, list: out })
   }
   /* ---- 离线数据导入（添加影片页）：把按番号命名的缓存文件夹（meta.json + images/ + movie.nfo）拷回 cache/movies ---- */
   if (p === '/api/offline/scan') {
@@ -15790,7 +18729,7 @@ async function handleActorApi(req, res, p) {
           imported.push(it.code)
         } catch (e) { errors.push(it.code + '：' + e.message) }
       }
-      if (imported.length) rescan()
+      if (imported.length) { try { virtCacheDrop() } catch (_) {}; rescan() }
       return json(res, { ok: true, imported, skipped, errors })
     } catch (e) { return json(res, { ok: false, error: e.message }) }
   }
@@ -16041,7 +18980,7 @@ function localSourceForCode(code) {
      * meta.tags 是刮削当时写好的（3913 行），没有就现算一份。 */
     const edTags = Array.isArray(m.tags) && m.tags.length ? m.tags : videoTagsOf('', 0, 0, (m.title || '') + ' ' + ((m.genres || []) || []).join(' '))
     return json(res, {
-      ok: true, code, fields: m.fields, images: imgs, sources, sourceData: srcVals,
+      ok: true, code, fields: m.fields, images: imgs, sources, sourceData: srcVals, fieldCands: m.fieldCands || {},
       offFilm: m.offFilm || null,
       /* MDC-NG 式详情页要的额外字段：原番号 / 评分 / 想看人数 / 刮削日志 / 改版 */
       origCode: m.origCode || '', score: m.score || '', wantWatch: Number(m.wantWatch) || 0,
@@ -16086,6 +19025,7 @@ function localSourceForCode(code) {
       samples: (r.samples || []).slice(0, 6),
       posterCands: (r.posterCands || []).slice(0, 6), fanartCands: (r.fanartCands || []).slice(0, 6)
     }
+    addFieldCands(m, 'custom', r)   // 候选池：保留这次抓取的各字段结果（含网站名）
     if (m.imgCands) delete m.imgCands.custom
     try { writeMovieCacheFile(code, m) } catch (_) {}
     const has = {}
@@ -16132,6 +19072,7 @@ function localSourceForCode(code) {
       release: r.date || r.release || '', runtime: r.runtime || 0, actors: r.actors || [], genres: r.genres || [],
       posterCands: r.posterCands || [], fanartCands: r.fanartCands || [], samples: r.samples || []
     }
+    addFieldCands(m, src, r)   // 候选池：保留这次抓取的各字段结果（含网站名）
     if (m.images) { delete m.images.posterUpTried; delete m.images.fanartUpTried }   // 新候选到了，解除「已试无更大」标记
     pick(src, '')
     try {
@@ -16152,6 +19093,58 @@ function localSourceForCode(code) {
       sourcesAll: scrapeSourcesOverview(code, m)
     })
   }
+  /* 字段级单独重刮（2026-12-14）：只抓指定源 / 指定字段，把结果写入候选池，不覆盖当前值。
+   * 入参 {code, field, src}；src 省略时用该字段的当前来源。返回该字段全部候选（含来源网站名）。
+   * 与 /api/scrape/source 的区别：这里即使抓到的当前值不变，也会在候选池里记一条，供逐条比对替换。 */
+  if (p === '/api/scrape/field-rescrape') {
+    const code = String(body.code || '').trim()
+    let field = String(body.field || '').trim()
+    let src = String(body.src || '').trim()
+    const m = readMovieCache(code)
+    if (!m || !m.fields) return json(res, { ok: false, error: '没有刮削数据（请先刮削一次）' })
+    if (field === 'year') field = 'release'
+    if (!FC_FIELDS.includes(field) && !['poster', 'fanart'].includes(field))
+      return json(res, { ok: false, error: '不支持重刮的字段：' + field })
+    if (!src && m.fields[field]) src = String(m.fields[field].src || '').trim()
+    if (!src || src === '手动' || src === '__local')
+      return json(res, { ok: false, error: '这个字段没有可重刮的来源，请在下拉里先选一个网站' })
+    let r = null
+    try {
+      if (src === 'javdb') r = await onlineScrapeSource(code)
+      else {
+        const cand = scCandidatesMulti(code).find(c => c.id === src) || scCandidates(code, src).find(c => c.id === src)
+        if (cand) r = await scTryCandidate(code, cand)
+      }
+    } catch (e) { return json(res, { ok: false, error: src + ' 抓取失败：' + e.message }) }
+    if (!r) return json(res, { ok: false, error: src + '：这个站没抓到「' + code + '」的内容' })
+    addFieldCands(m, src, r)   // 候选池累积（各字段）
+    try { writeMovieCacheFile(code, m) } catch (_) {}
+    const cands = (m.fieldCands && m.fieldCands[field]) || []
+    return json(res, { ok: true, src, field, cands, title: r.title || '' })
+  }
+  /* 批量补演员名：GET 查进度 / POST {action:'start',limit} 起、{action:'stop'} 停 */
+  if (p === '/api/scrape/actors') {
+    if (req.method === 'GET') {
+      return json(res, {
+        ok: true, running: ACTOR_FIX.running, cur: ACTOR_FIX.cur,
+        done: ACTOR_FIX.done, total: ACTOR_FIX.total,
+        okN: ACTOR_FIX.ok, failN: ACTOR_FIX.fail, skipN: ACTOR_FIX.skip,
+        pending: actorFixCodes(0).length, lastErr: ACTOR_FIX.lastErr, startedAt: ACTOR_FIX.startedAt
+      })
+    }
+    const act = String(body.action || 'start')
+    if (act === 'stop') { ACTOR_FIX.stop = true; return json(res, { ok: true, stopping: true, done: ACTOR_FIX.done, total: ACTOR_FIX.total }) }
+    if (ACTOR_FIX.running) return json(res, { ok: true, running: true, done: ACTOR_FIX.done, total: ACTOR_FIX.total })
+    const limit = Math.max(1, Math.min(5000, Number(body.limit) || 300))
+    /* 指定番号清单（2026-12-14）：给「演员有值但值是错的」那批用 —— 传 codes + force，
+     * 只重抓演员字段，其它字段与图片一律不动（比 redo 安全：抓不到就失败，不会先删掉老数据）。 */
+    const codes = Array.isArray(body.codes) ? body.codes.map(s => String(s || '').trim()).filter(Boolean) : null
+    if (codes && codes.length) { ACTOR_FIX.q = codes.slice(0, 5000); ACTOR_FIX.force = !!body.force }
+    else { ACTOR_FIX.q = actorFixCodes(limit); ACTOR_FIX.force = false }
+    if (!ACTOR_FIX.q.length) return json(res, { ok: true, empty: true, running: false, pending: 0 })
+    actorFixRun().catch(e => { ACTOR_FIX.running = false; ACTOR_FIX.lastErr = String(e && e.message || e) })
+    return json(res, { ok: true, started: true, total: ACTOR_FIX.q.length, pending: actorFixCodes(0).length })
+  }
   /* 单独换某字段的来源：文本字段直接取该源的值；主图字段从该源候选重新下载 */
   if (p === '/api/scrape/field') {
     const code = String(body.code || '').trim()
@@ -16167,7 +19160,13 @@ function localSourceForCode(code) {
         if (!SC_TEXT_FIELDS.concat(['actors', 'genres']).includes(k)) continue
         let v = Array.isArray(raw) ? raw : String(raw == null ? '' : raw)
         if (k === 'runtime') v = Number(v) || 0
-        if (k === 'actors' || k === 'genres') v = String(raw || '').split(/[、,，\s]+/).map(x => x.trim()).filter(Boolean)
+        if (k === 'actors' || k === 'genres') {
+          /* 前端演员编辑器直接给数组（名字里可能带空格，如英文名 Yua Mikami）：
+           * 数组原样收，只有字符串才切分，否则空格会把一个名字劈成两个人 */
+          v = Array.isArray(raw)
+            ? raw.map(x => String(x == null ? '' : x).trim()).filter(Boolean)
+            : String(raw || '').split(/[、,，;；\n]+/).map(x => x.trim()).filter(Boolean)
+        }
         m.fields[k] = { v, src: '手动' }
         changed.push(k)
         if (k === 'title') m.title = Array.isArray(v) ? v.join('、') : v
@@ -16188,14 +19187,32 @@ function localSourceForCode(code) {
       mirrorMeta(code); patchDataItem(code)
       return json(res, { ok: true, code, changed })
     }
-    const manual = body.value !== undefined
+    const hasCand = body.candValue !== undefined && body.candValue !== null
+    const manual = body.value !== undefined && !hasCand
     const isLocal = src === '__local'          // 「使用本地数据」：影片文件夹自带的 NFO / 海报
     const loc = isLocal ? localSourceForCode(code) : null
     if (isLocal && (!loc || !loc.values)) return json(res, { ok: false, error: '这部影片没有本地数据（媒体库里找不到对应的视频 / NFO）' })
     const r = (manual || isLocal) ? null : m.sourceData[src]
     if (!manual && !isLocal && !r) return json(res, { ok: false, error: m.sourceData ? ('来源不存在：' + src) : '没有多源刮削数据（请重新刮削一次）' })
     if (field === 'poster' || field === 'fanart') {
-      if (isLocal) {
+      /* 手动填图片 URL（2026-12-11）：哪个源都没给封面的片子，用户直接贴一张图的地址。
+       * 走和「换源」完全同一套下载 + 校验（方向、最小宽度、DMM 占位图识别），
+       * 贴错了方向会被明确拒掉，而不是存进去一张糊图/横图当竖版。 */
+      const manualUrl = (body.value != null && /^https?:\/\//i.test(String(body.value).trim())) ? String(body.value).trim() : ''
+      if (manualUrl) {
+        try {
+          const one = await scSaveOne(path.join(cacheDir(), 'movies', code.replace(/[^\w.-]/g, '_')), [manualUrl], field)
+          m.images[field] = one.url
+          m.images[field + 'Src'] = '手动'
+          m.images[field + 'Meta'] = { w: one.w, h: one.h, bytes: one.bytes }
+          m.scrapedAt = new Date().toISOString()
+        } catch (e) {
+          return json(res, {
+            ok: false, error: '这张图不能用：' + e.message +
+              (field === 'poster' ? '（竖版封面要竖图，宽度 ≥500）' : '（横版主图要横图，宽度 ≥1600）')
+          })
+        }
+      } else if (isLocal) {
         /* 本地海报：把影片文件夹里那张图原样拷进离线数据（不联网、不重新下载） */
         const sp = field === 'poster' ? loc.posterPath : loc.fanartPath
         if (!sp) return json(res, { ok: false, error: '影片文件夹里没有' + (field === 'poster' ? '竖版海报' : '横版主图') })
@@ -16224,14 +19241,29 @@ function localSourceForCode(code) {
         m.scrapedAt = new Date().toISOString()   // 换图后改版本号，详情页的封面立即刷新
       } catch (e) { return json(res, { ok: false, error: e.message }) }
       }
-    } else if (field === 'year') {
+    } else if (field === 'year' && !hasCand) {
       const v = isLocal ? String(loc.values.release || '').slice(0, 4) : String(r.release || '').slice(0, 4)
       if (!v) return json(res, { ok: false, error: isLocal ? '本地 NFO 里没有发行日期' : '该来源没有发行日期，无法取年份' })
       m.fields.year = { v, src: isLocal ? '本地数据' : src }
       m.fields.release = { v: isLocal ? loc.values.release : r.release, src: isLocal ? '本地数据' : src }
       m.year = v; m.release = isLocal ? loc.values.release : r.release
-    } else if (SC_TEXT_FIELDS.includes(field) || field === 'actors' || field === 'genres') {
-      if (body.value !== undefined) {
+    } else if (SC_TEXT_FIELDS.includes(field) || field === 'actors' || field === 'genres' || field === 'year') {
+      if (hasCand) {
+        /* 候选池历史值：直接用它写回，来源保留该候选的网站名（src），不标「手动」 */
+        let v = body.candValue
+        if (field === 'actors' || field === 'genres') {
+          v = Array.isArray(v) ? v.map(x => String(x == null ? '' : x).trim()).filter(Boolean)
+            : String(v || '').split(/[、，,;；\n]+/).map(x => x.trim()).filter(Boolean)
+        } else if (field === 'runtime') v = Math.round(parseFloat(v)) || 0
+        else v = String(v).trim()
+        const ok = Array.isArray(v) ? v.length > 0 : (field === 'runtime' ? v > 0 : !!v)
+        if (!ok) return json(res, { ok: false, error: '候选值是空的，无法覆盖' })
+        if (field === 'year') { m.fields.year = { v, src }; m.year = v }
+        else {
+          m.fields[field] = { v, src }; m[field] = v
+          if (field === 'release') { const y = String(v || '').slice(0, 4); m.year = y; m.fields.year = { v: y, src } }
+        }
+      } else if (body.value !== undefined) {
         // 手动编辑：body.value 存在时直接采用用户输入，来源标「手动」；重新刮削会被覆盖
         const raw = String(body.value).trim()
         const v = (field === 'actors' || field === 'genres')
@@ -16362,6 +19394,7 @@ function localSourceForCode(code) {
     const dir = path.join(root, code.replace(/[^\w.-]/g, '_'))
     if (!code || !dir.startsWith(root + path.sep)) return json(res, { ok: false, error: '非法番号' })
     try { fs.rmSync(dir, { recursive: true, force: true }) } catch (e) { return json(res, { ok: false, error: e.message }) }
+    try { virtCacheDrop() } catch (_) {}
     return json(res, { ok: true })
   }
   /* ---------- 移除影片（详情页「删除」按钮，v0.3.0 只读媒体库语义）----------
@@ -16370,19 +19403,98 @@ function localSourceForCode(code) {
    *   2. 条目从影片库隐藏（hidden），挂载目录里的视频不再展示；
    *      想彻底恢复：删掉视频文件后取消隐藏，或在设置里清掉隐藏列表。 */
   if (p === '/api/movie/delete') {
-    const code = String(body.code || '').trim()
-    if (!code) return json(res, { ok: false, error: '缺少番号' })
-    const items = (DATA && Array.isArray(DATA.items) ? DATA.items : []).filter(x => bare(x.code) === bare(code))
-    /* 离线数据：整个番号文件夹（meta.json + images + 磁力缓存） */
-    const root = path.join(cacheDir(), 'movies')
-    const offDir = offlineCodeDir(code, items[0])
-    let offline = false, offlineErr = ''
-    if (offDir.startsWith(root + path.sep) && fs.existsSync(offDir)) {
-      try { fs.rmSync(offDir, { recursive: true, force: true }); offline = true }
-      catch (e) { offlineErr = '离线数据文件夹删除失败：' + e.message }
+    const rawCode = String(body.code || '').trim()
+    if (!rawCode) return json(res, { ok: false, error: '缺少番号' })
+    const cb = bare(rawCode)
+    const items = (DATA && Array.isArray(DATA.items) ? DATA.items : []).filter(x => bare(x.code) === cb)
+    /* ⚠ 彻底删除（2026-12-14）：以前只 setHidden + 删离线目录，条目还留在 DATA 内存里、
+     * scrape-history / 个人数据 / 收藏 / 隐藏列表也留着尾巴 —— 刷新详情页它还能从在线兜底
+     * 被画出来，data.json 里也查得到。现在把这个番号的所有内容清干净：
+     *   1) 离线数据目录（按 bare 匹配全部同名目录一起删，防 FC2-xxx / FC2xxx 平行目录）
+     *   2) 纯资料条目（无视频文件）直接从 DATA 摘掉；有视频文件的条目保留文件并隐藏
+     *   3) 刮削历史、个人评分/备注/标签、影片收藏、预览缓存、待跑队列 / 115 盯梢、
+     *      隐藏列表（无视频时清掉） + 在线资料跳过表（防止再被补回来）
+     * 挂载目录里的视频文件本身仍然不动（只读原则）。 */
+    /* 删除网盘源文件（仅详情页删除传 delSource:true；批量删除 / 清理小文件不带这个标记，
+     * 保持原来「视频文件一律不动」的语义）。先删源文件再清记录，结果随响应返回给前端弹窗。 */
+    const delSource = body.delSource === true
+    const srcResults = []
+    const srcOkRels = new Set()
+    if (delSource) {
+      const rels = []
+      const pickOfRel = new Map()
+      for (const it of items) {
+        if (!it) continue
+        const addRel = (r, pick) => {
+          if (!r) return
+          if (!rels.includes(r)) rels.push(r)
+          if (pick && !pickOfRel.has(r)) pickOfRel.set(r, pick)
+        }
+        addRel(it.relVideo, it.pick)
+        for (const f of (it.files || [])) if (f) addRel(f.relVideo, f.pick)
+      }
+      for (const rel of rels) {
+        /* 只删网盘来源；本地挂载目录 / 在线资料的条目不动 */
+        if (!v115Rel(rel) && !davRel(rel)) continue
+        const pick = pickOfRel.get(rel) || ((V115_MAP.get(rel) || {}).pick) || ''
+        const r = await netSrcDelete(rel, pick)
+        srcResults.push(r)
+        if (r.ok) srcOkRels.add(rel)
+      }
     }
-    /* 条目隐藏 + 观看记录出清 */
-    try { setHidden(code, true) } catch (e) { if (!offlineErr) offlineErr = e.message }
+    const hasFile = items.some(it => it && [it.relVideo].concat((it.files || []).map(f => f && f.relVideo))
+      .some(r => r && !srcOkRels.has(r)))
+    const root = path.join(cacheDir(), 'movies')
+    let offline = false, offlineErr = '', removedDirs = []
+    try {
+      const cands = new Set()
+      try { cands.add(path.basename(offlineCodeDir(rawCode, items[0]))) } catch (_) {}
+      try {
+        for (const d of fs.readdirSync(root)) if (bare(d) === cb) cands.add(d)
+      } catch (_) {}
+      for (const d of cands) {
+        if (!d) continue
+        const dp = path.join(root, d)
+        if (!dp.startsWith(root + path.sep) || !fs.existsSync(dp)) continue
+        try { fs.rmSync(dp, { recursive: true, force: true }); offline = true; removedDirs.push(d); try { virtCacheDrop() } catch (_) {} }
+        catch (e) { if (!offlineErr) offlineErr = '离线数据文件夹删除失败：' + e.message }
+      }
+    } catch (e) { if (!offlineErr) offlineErr = e.message }
+    /* 刮削历史：把该番号的记录摘掉（连失败 / 排队占位一起） */
+    try {
+      scrapeHistLoad()
+      const before = SCRAPE_HIST.list.length
+      SCRAPE_HIST.list = SCRAPE_HIST.list.filter(x => !(x && bare(x.code) === cb))
+      if (SCRAPE_HIST.list.length !== before) {
+        try { fs.writeFileSync(SCRAPE_HIST_FILE(), JSON.stringify(SCRAPE_HIST.list)) } catch (_) {}
+      }
+    } catch (_) {}
+    /* 待跑队列 / 115 盯梢 / 预览缓存：该番号不再继续排队，也不占着位置 */
+    try { if (AUTO_INGEST && Array.isArray(AUTO_INGEST.queue)) { AUTO_INGEST.queue = AUTO_INGEST.queue.filter(c => bare(c) !== cb); autoQSave() } } catch (_) {}
+    try { if (W115 && Array.isArray(W115.jobs)) { const n0 = W115.jobs.length; W115.jobs = W115.jobs.filter(j => !(j && bare(j.code) === cb)); if (W115.jobs.length !== n0) w115Save() } } catch (_) {}
+    try {
+      if (PREV_QUEUE && PREV_QUEUE.length) PREV_QUEUE = PREV_QUEUE.filter(c => bare(c) !== cb)
+      let n0 = PREV_SET ? PREV_SET.size : 0
+      if (PREV_SET) for (const k of [...PREV_SET]) if (bare(k) === cb) PREV_SET.delete(k)
+      if (PREV_SET && PREV_SET.size !== n0) previewSave()
+    } catch (_) {}
+    try { if (typeof PV_ONLINE !== 'undefined' && PV_ONLINE && typeof PV_ONLINE.delete === 'function') for (const k of [...PV_ONLINE.keys()]) if (bare(k) === cb) PV_ONLINE.delete(k) } catch (_) {}
+    /* 个人数据（评分 / 备注 / 自定义标签） */
+    try { if (UD && cb in UD) { delete UD[cb]; udSaveSoon() } } catch (_) {}
+    /* 收藏（影片）：服务端这份也摘掉，避免留下永远点不开的幽灵 */
+    try {
+      if (CFG.favorites && Array.isArray(CFG.favorites.movies)) {
+        const before = CFG.favorites.movies.length
+        CFG.favorites.movies = CFG.favorites.movies.filter(c => bare(c) !== cb)
+        if (CFG.favorites.movies.length !== before) writeCfg()
+      }
+    } catch (_) {}
+    /* 隐藏列表：有文件仍要隐藏；纯资料条目已彻底移除，不该在隐藏名单里留个名字 */
+    try { setHidden(rawCode, hasFile) } catch (e) { if (!offlineErr) offlineErr = e.message }
+    /* 在线资料兜底：把这个番号记进跳过表，防止 scrapedVirtualItems 再补回来 */
+    try { virtualSkipAdd([rawCode]) } catch (_) {}
+    /* DATA：纯资料条目直接摘掉；有文件的保留但标 hidden（并从观看记录清掉） */
+    let removedItems = 0
     if (DATA && Array.isArray(DATA.items)) {
       const vids = []
       for (const it of items) {
@@ -16396,8 +19508,20 @@ function localSourceForCode(code) {
         if (vids.some(v => rel === v || rel.startsWith(v + '/')) || prefixes.some(pp => pp && rel.startsWith(pp + '/'))) delete WATCH[k]
       })
       watchSaveSoon()
+      const before = DATA.items.length
+      DATA.items = DATA.items.filter(it => {
+        if (!it || bare(it.code) !== cb) return true
+        /* 已经成功从网盘删掉的源文件不再算「还在」：全删光 → 条目彻底摘除；
+         * 还剩本地文件或删除失败的网盘文件 → 保留条目并标 hidden。 */
+        const rem = [it.relVideo].concat((it.files || []).map(f => f && f.relVideo)).filter(r => r && !srcOkRels.has(r))
+        if (rem.length) { it.hidden = true; return true }
+        return false
+      })
+      removedItems = before - DATA.items.length
+      try { DATA_REV++ } catch (_) {}
+      if (removedItems) { try { saveScanResult() } catch (_) {} }
     }
-    return json(res, { ok: true, code, offline, offlineErr, hidden: true })
+    return json(res, { ok: true, code: rawCode, offline, offlineErr, hidden: hasFile, purged: true, removedItems, removedDirs, delSource, sources: srcResults })
   }
 
   return json(res, { ok: false, error: 'unknown api' })
@@ -16464,7 +19588,7 @@ async function w115FindMatches(code) {
   const re = new RegExp('(^|[^A-Z0-9])' + ccode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '($|[^A-Z0-9])')
   const matches = []
   const seen = new Set()
-  for (const lib of LIBS) {
+  for (const lib of localWalkLibs(LIBS)) {
     for (const v of await walkAsync(lib)) {
       if (seen.has(v)) continue; seen.add(v)
       let pc = ''
@@ -16676,6 +19800,9 @@ async function rankUpdateAsync() {
       RANKUP.count += rows.length
     }
     if (fresh.length) { try { writeExtraRoster(extra.concat(fresh)); RANKUP.added = fresh.length; AVA_ONLINE_INDEX = null } catch (_) {} }
+    /* 榜单新补进附加名册的是空壳（只有名字+mnid+作品数）：马上用 relay 名册补资料与头像指针，
+     * 否则点进新上榜女优页面全是「——」还无头像。 */
+    if (fresh.length) setTimeout(() => { actorEnrichOnce('rank').catch(() => {}) }, 1500)
     const tmp = RANK_FILE + '.tmp'
     // 走中转时 updatedAt 记中转数据的时间：数据新鲜（当天）就不再重试，过期了每小时自动重试
     fs.writeFileSync(tmp, JSON.stringify({ updatedAt: viaRelay && relayAt ? relayAt : Date.now(), via: viaRelay ? 'relay' : 'direct', day: out.day, week: out.week, month: out.month }))
@@ -16843,6 +19970,8 @@ async function rosterSyncOnce(tag) {
     ROSTER_SYNC.remoteSize = rz || buf.length
     ROSTER_SYNC.last = Date.now(); rosterSyncSave()
     console.log('[roster-sync] %s：合并完成 远端 %d / 本地 %d → 新增 %d 人、补全字段 %d 处', tag, remote.length, before, addedN, filled)
+    /* 名册同步只合并主名册：附加名册里的空壳（榜单/本地建档）顺带用这份远端数据补全（relayBuf 缓存命中，不重新下） */
+    setTimeout(() => { actorEnrichOnce('roster-sync').catch(() => {}) }, 1500)
     return { ok: true, before, remote: remote.length, added: addedN, filled }
   } catch (e) {
     /* 失败**不**更新 last（last 只记「上次成功」）→ 定时器隔 1 小时会再试，
@@ -16870,293 +19999,6 @@ function rosterSyncTick() {
 setInterval(rosterSyncTick, 30 * 60 * 1000)
 setTimeout(rosterSyncTick, 8 * 60 * 1000)                 // 启动 8 分钟后先查一次（补上停机期间错过的时点）
 
-/* ================================================================
- * MissAV 在线播放（借鉴 happy-capy 的线路发现 + 镜像中转架构）
- *   线路发现：X99 导航站（x99dh.cc/vip/my/pro）首页 encodedData
- *             → base64+URI 解码 → name=MissAV 的 urls 数组（免翻镜像列表）
- *   视频解析：镜像详情页 /cn/<番号> → 解 Dean Edwards packer → surrit.com/<uuid>/playlist.m3u8
- *   播放中转：surrit 对大陆 IP 封锁 + jmpres 校验 Referer，浏览器无法直连，
- *             由本服务按 <镜像>/jmpres/surrit.com/<uuid>/… 取流并重写 m3u8；
- *             302 落地的 CDN 带 Access-Control-Allow-Origin:* ，hls.js 直接可用。
- *   镜像全部为国内可直连域名，不走代理（代理只给刮削等其他出网用）。
- * ================================================================ */
-const MISSAV_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/604.1.14 (KHTML, like Gecko)'
-const MISSAV_X99_HOSTS = ['x99dh.cc', 'x99dh.vip', 'x99dh.my', 'x99dh.pro']
-const MISSAV_FALLBACK_ROUTES = ['https://www.njavtv.my', 'https://www.thisav.my', 'https://www.missav888.cc', 'https://www.njav01.net', 'https://www.missav.watch']
-const MISSAV = { routes: [], routesTs: 0, health: new Map(), resolved: new Map() }   // resolved: code -> {uuid, site, ts}
-
-function mvHealth(site) {
-  if (!MISSAV.health.has(site)) MISSAV.health.set(site, { failures: 0, cooldownUntil: 0 })
-  return MISSAV.health.get(site)
-}
-function mvNote(site, ok) {
-  const h = mvHealth(site)
-  if (ok) { h.failures = 0; h.cooldownUntil = 0 }
-  else { h.failures++; h.cooldownUntil = Date.now() + Math.min(5, h.failures) * 60 * 1000 }
-}
-
-/* 直连抓取：优先 fetch（undici）——CDN（vcsheaye.cc 等）会对 https.request 的
- * 裸请求特征直接 403（同 URL fetch 200 / https.get 403 实测）；失败且配置了代理
- * 时兜底走一次隧道代理（fetch 不认代理环境变量，退回 https.request 实现）。 */
-function mvRawOnce(url, hdrs = {}, deadlineMs = 20000, useProxy = false) {
-  return new Promise((resolve, reject) => {
-    const uu = new URL(url)
-    const o = {
-      host: uu.hostname, port: uu.port || 443, path: uu.pathname + uu.search, method: 'GET',
-      headers: Object.assign({ 'user-agent': MISSAV_UA, accept: 'text/html,*/*' }, hdrs)
-    }
-    const pUrl = useProxy ? proxyUrl() : ''
-    if (pUrl) o.agent = tunnelAgent(pUrl)
-    delete o.headers.__proxied
-    const rq = https.request(o, rs => {
-      const chunks = []
-      rs.on('data', c => chunks.push(c))
-      rs.on('end', () => resolve({ status: rs.statusCode, headers: rs.headers, buf: Buffer.concat(chunks) }))
-    })
-    const dl = setTimeout(() => rq.destroy(new Error('timeout')), deadlineMs)
-    rq.on('error', e => { clearTimeout(dl); reject(e) })
-    rq.end()
-  })
-}
-async function mvOnce(url, hdrs = {}, deadlineMs = 20000, useProxy = false) {
-  if (useProxy) return mvRawOnce(url, hdrs, deadlineMs, true)
-  const h = Object.assign({}, hdrs)
-  delete h.__proxied
-  try {
-    const rs = await fetch(url, { headers: h, redirect: 'manual', signal: AbortSignal.timeout(deadlineMs || 20000) })
-    const headers = {}
-    rs.headers.forEach((v, k) => { headers[k] = v })
-    return { status: rs.status, headers, buf: Buffer.from(await rs.arrayBuffer()) }
-  } catch (e) {
-    if (proxyUrl()) return mvRawOnce(url, hdrs, deadlineMs, true)
-    throw e
-  }
-}
-async function mvFetch(url, hdrs = {}, deadlineMs = 20000) {
-  let cur = url
-  for (let hop = 0; hop <= 5; hop++) {
-    let rs
-    try { rs = await mvOnce(cur, hdrs, deadlineMs) }
-    catch (e) {
-      if (proxyUrl() && !hdrs.__proxied) {   // 直连挂了 → 兜底走代理再试一次
-        try { rs = await mvOnce(cur, Object.assign({}, hdrs, { __proxied: 1 }), deadlineMs, true) }
-        catch (e2) { throw e2 }
-      } else throw e
-    }
-    if ([301, 302, 303, 307, 308].includes(rs.status) && rs.headers.location) {
-      cur = new URL(rs.headers.location, cur).href
-      continue
-    }
-    rs.finalUrl = cur
-    return rs
-  }
-  throw new Error('重定向次数过多')
-}
-
-/* X99 导航站线路发现（1 小时缓存； healthy 优先排序在 resolve 时做） */
-async function missavRoutes() {
-  if (MISSAV.routes.length && Date.now() - MISSAV.routesTs < 3600e3) return MISSAV.routes
-  for (const h of MISSAV_X99_HOSTS) {
-    try {
-      const rs = await mvFetch('https://' + h + '/', {}, 12000)   // X99 首页常回 500，但内容可用（happy-capy 同款处理）
-      const m = String(rs.buf).match(/encodedData\s*=\s*(['"])([^'"]+)\1/)
-      if (!m) continue
-      let raw = Buffer.from(m[2], 'base64').toString('utf8')
-      let sites = null
-      for (const cand of [raw, decodeURIComponent(raw)]) {
-        try { sites = JSON.parse(cand); break } catch (_) {}
-      }
-      const mv = Array.isArray(sites) && sites.find(s => s && s.name === 'MissAV' && Array.isArray(s.urls))
-      if (mv && mv.urls.length) {
-        MISSAV.routes = mv.urls.map(x => String(x.url || '').replace(/\/+$/, '').replace(/\/cn$/, '')).filter(Boolean)
-        MISSAV.routesTs = Date.now()
-        console.log('[missav] 线路发现成功：' + MISSAV.routes.length + ' 个镜像（' + h + '）')
-        return MISSAV.routes
-      }
-    } catch (_) {}
-  }
-  MISSAV.routes = MISSAV_FALLBACK_ROUTES.slice()
-  MISSAV.routesTs = Date.now()
-  console.log('[missav] X99 发现失败，使用内置兜底镜像 ' + MISSAV.routes.length + ' 个')
-  return MISSAV.routes
-}
-
-/* 解 Dean Edwards packer（eval(function(p,a,c,k,e,d)...)）→ 取 surrit m3u8 */
-function missavUnpack(html) {
-  const m = String(html || '').match(/eval\(function\(p,a,c,k,e,d\)[\s\S]{0,3000}?\}\('((?:\\.|[^'\\])*)',\s*(\d+),\s*\d+,\s*'((?:\\.|[^'\\])*)'\.split\('\|'\)/)
-  if (!m) return {}
-  const radix = Number(m[2]), words = m[3].split('|')
-  if (!(radix >= 2 && radix <= 36) || words.length > 256) return {}
-  const payload = m[1].replace(/\\'/g, "'").replace(/\\\\/g, '\\')
-  const expanded = payload.replace(/\b[0-9a-z]+\b/gi, tok => {
-    const i = parseInt(tok, radix)
-    return (Number.isInteger(i) && words[i]) ? words[i] : tok
-  })
-  const out = {}
-  const sm = expanded.match(/\b(?:source1280|source842|source)\s*=\s*['"](https:\/\/surrit\.com\/[a-f0-9-]{36}\/[^'"\s]+\.m3u8)['"]/i)
-  if (sm) out.source = sm[1]
-  const um = expanded.match(/https:\/\/surrit\.com\/([a-f0-9-]{36})\//i) || null
-  if (um) out.uuid = um[1]
-  return out
-}
-function missavExtractUuid(html) {
-  let m = String(html).match(/nineyu\.com\/([a-f0-9-]{36})\/seek\/_0\.jpg/i) || String(html).match(/nineyu\.com\/([a-f0-9-]{36})/i)
-  if (m) return m[1]
-  m = String(html).match(/https?:\/\/surrit\.com\/([a-f0-9-]{36})\//i)
-  if (m) return m[1]
-  const all = String(html).match(/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}/ig)
-  return all && all.length ? all[0] : ''
-}
-
-/* 番号 → {uuid, site}：按健康度排序镜像逐个试 /cn/<番号> */
-async function missavResolve(code) {
-  const key = String(code || '').trim().toLowerCase()
-  const hit = MISSAV.resolved.get(key)
-  if (hit && Date.now() - hit.ts < 12 * 3600e3) return hit
-  const routes = await missavRoutes()
-  const ordered = routes.slice().sort((a, b) => (mvHealth(a).failures - mvHealth(b).failures) || a.localeCompare(b))
-  let notFound = false
-  for (const site of ordered) {
-    if (mvHealth(site).cooldownUntil > Date.now()) continue
-    try {
-      const rs = await mvFetch(site + '/cn/' + encodeURIComponent(key), {}, 20000)
-      if (rs.status !== 200) { mvNote(site, false); continue }
-      const html = rs.buf.toString('utf8')
-      if (!/missav/i.test(html)) { mvNote(site, false); continue }
-      if (/(?:已下架|影片不存在|video removed|video not found)/i.test(html)) { notFound = true; break }
-      const unpacked = missavUnpack(html)
-      const uuid = unpacked.uuid || missavExtractUuid(html)
-      if (!uuid) { mvNote(site, false); continue }
-      mvNote(site, true)
-      const rec = { uuid, site, ts: Date.now() }
-      MISSAV.resolved.set(key, rec)
-      if (MISSAV.resolved.size > 500) MISSAV.resolved.delete(MISSAV.resolved.keys().next().value)
-      console.log('[missav] ' + code + ' → uuid=' + uuid + ' @ ' + site)
-      return rec
-    } catch (_) { mvNote(site, false) }
-  }
-  return notFound ? { notfound: true } : null
-}
-
-async function handleMissavPlay(req, res, u) {
-  const code = String(u.searchParams.get('code') || '').trim()
-  if (!code) return json(res, { ok: false, error: '缺少番号' })
-  try {
-    const r = await missavResolve(code)
-    if (!r) return json(res, { ok: false, error: '解析失败：所有镜像都不可用或影片未被收录' })
-    if (r.notfound) return json(res, { ok: false, error: 'MissAV 已下架或未收录这部影片', notfound: true })
-    return json(res, {
-      ok: true, code, uuid: r.uuid, site: r.site,
-      master: '/api/missav/hls/' + r.uuid + '/playlist.m3u8?m=' + encodeURIComponent(r.site)
-    })
-  } catch (e) { return json(res, { ok: false, error: '解析失败：' + e.message }) }
-}
-
-/* 相对路径解析（m3u8 变体/分片 → 站内中转路径） */
-function mvJoinPath(baseDir, rel) {
-  const parts = baseDir.split('/').filter(Boolean)
-  for (const seg of rel.split('/')) {
-    if (!seg || seg === '.') continue
-    if (seg === '..') parts.pop()
-    else if (seg.includes('?') || seg.includes('#')) { parts.push(seg); break }
-    else parts.push(seg)
-  }
-  return '/' + parts.join('/')
-}
-function missavHlsReq(res, p, u) {
-  const mm = p.match(/^\/api\/missav\/hls\/([a-f0-9-]{36})(\/.*)$/i)
-  if (!mm) { res.writeHead(404); return res.end() }
-  const uuid = mm[1], rest = mm[2]
-  const isPlaylist = /\.m3u8$/i.test(rest)
-  const mirror = u.searchParams.get('m') || ''
-  const otherQ = new URLSearchParams(u.searchParams); otherQ.delete('m')
-  const suffix = otherQ.toString() ? '?' + otherQ.toString() : ''
-  const routes = MISSAV.routes.length ? MISSAV.routes : MISSAV_FALLBACK_ROUTES
-  const ordered = [mirror, ...routes].filter(Boolean).filter((x, i, a) => a.indexOf(x) === i).slice(0, 4)
-  /* CDN 防盗链策略组合拳（域名还会轮换）：有的 CDN 带镜像 referer 才给真 m3u8，
-   * 有的反而只给无 referer 放行，还有的直接 403。逐镜像 ×「带/不带 referer」组合尝试，
-   * 每次结果都用 #EXTM3U 验货，假货（JPEG 诱饵）就换下一组合。 */
-  const attempts = []
-  for (const site of ordered) attempts.push({ site, ref: true }, { site, ref: false })
-  let idx = 0
-  const tryRoute = () => {
-    if (idx >= attempts.length) { if (!res.headersSent) { res.writeHead(502) } return res.end('missav relay failed') }
-    const att = attempts[idx++]
-    const upstream = att.site + '/jmpres/surrit.com/' + uuid + rest + suffix
-    mvStreamUpstream(upstream, att, isPlaylist, res, (err, buf) => {
-      if (buf) {   // m3u8 内容拿到但需要重写——先验货：CDN 防盗链会把请求引到 JPEG 诱饵图
-        const text0 = Buffer.concat(buf).toString('utf8')
-        if (!/^\uFEFF?\s*#EXTM3U/.test(text0)) { mvNote(att.site, false); return tryRoute() }
-        mvNote(att.site, true)
-        const baseDir = rest.replace(/[^/]*$/, '')
-        const out = missavRewriteM3U8(text0, uuid, baseDir, att.site)
-        res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8', 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' })
-        return res.end(out)
-      }
-      mvNote(att.site, false)
-      tryRoute()
-    }, uuid)
-  }
-  tryRoute()
-}
-/* m3u8 重写：变体/分片 URI 全部指向本服务中转路径（保留上游原有 query，m 参数另拼） */
-function missavRewriteM3U8(text, uuid, baseDir, site) {
-  return String(text).split(/\r?\n/).map(line => {
-    const t = line.trim()
-    if (!t || t.startsWith('#')) return line
-    let pth, q = ''
-    const qi = t.indexOf('?')
-    if (qi >= 0) { q = t.slice(qi); t = t.slice(0, qi) }
-    if (/^https?:\/\//i.test(t)) {
-      let uu
-      try { uu = new URL(t) } catch (_) { return line }
-      if (!/surrit\.com$/i.test(uu.hostname)) return line
-      pth = uu.pathname
-      q = uu.search || q
-    } else {
-      pth = mvJoinPath(baseDir, t)
-    }
-    return '/api/missav/hls/' + uuid + pth + q + (q ? '&' : '?') + 'm=' + encodeURIComponent(site)
-  }).join('\n')
-}
-/* 上游取流：m3u8 走 302 跟随后缓冲（交给回调重写），分片直接管道。
- * 同 mvOnce：必须用 fetch（undici），https.get 会被 CDN 403。
- * referer 必须保留（镜像站 referer 是 CDN 防盗链白名单，不带会收到 JPEG 诱饵图）。 */
-function mvStreamUpstream(url, att, isPlaylist, res, onDone, uuid) {
-  const site = att.site
-  const hdrs = { 'user-agent': MISSAV_UA, accept: '*/*' }
-  if (att.ref !== false) hdrs.referer = site + '/'   // 带/不带 referer 两种组合都试（见 missavHlsReq）
-  const deadline = isPlaylist ? 25000 : 120000   // 分片可能几 MB，给足墙钟；m3u8 快速失败
-  ;(async () => {
-    let cur = url
-    for (let hop = 0; hop <= 5; hop++) {
-      let rs
-      try { rs = await fetch(cur, { headers: hdrs, redirect: 'manual', signal: AbortSignal.timeout(deadline) }) }
-      catch (e) { return onDone(e, null) }
-      if ([301, 302, 303, 307, 308].includes(rs.status) && rs.headers.get('location')) {
-        try { if (rs.body) rs.body.cancel().catch(() => {}) } catch (_) {}
-        cur = new URL(rs.headers.get('location'), cur).href
-        continue
-      }
-      if (rs.status !== 200) { try { if (rs.body) rs.body.cancel().catch(() => {}) } catch (_) {} return onDone(new Error('HTTP ' + rs.status), null) }
-      if (!isPlaylist) {
-        const hh = { 'Content-Type': rs.headers.get('content-type') || 'video/mp2t', 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' }
-        if (rs.headers.get('content-length')) hh['Content-Length'] = rs.headers.get('content-length')
-        if (rs.headers.get('accept-ranges')) hh['Accept-Ranges'] = rs.headers.get('accept-ranges')
-        if (rs.headers.get('content-range')) hh['Content-Range'] = rs.headers.get('content-range')
-        res.writeHead(rs.status === 206 ? 206 : 200, hh)
-        require('stream').Readable.fromWeb(rs.body).pipe(res)
-        return
-      }
-      const chunks = []
-      try { for await (const c of rs.body) chunks.push(Buffer.from(c)) }
-      catch (e) { return onDone(e, null) }
-      return onDone(null, chunks)
-    }
-    return onDone(new Error('重定向次数过多'), null)
-  })()
-}
-
 const server = http.createServer((req, res) => {
   try {
     const u = new URL(req.url, 'http://x')
@@ -17175,6 +20017,13 @@ const server = http.createServer((req, res) => {
         if (p.startsWith('/api/') || p.startsWith('/media/') || p.startsWith('/cache/') || p.startsWith('/thumb/')) { res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' }); return res.end('{"ok":false,"error":"需要访问口令"}') }
         res.writeHead(302, { Location: '/login' }); return res.end()
       }
+    }
+    /* ---------- 硬件转码旁挂：命中 /api/tx/* 或 /tx/* 就由 transcode.js 自行应答 ----------
+     * 放在口令校验之后，转码接口与分片请求跟其它接口受同一套鉴权保护。
+     * 返回 false 表示"不归我管"，落到下面的原有路由，行为与未安装时完全一致。 */
+    {
+      const tx = txModule()
+      if (tx && tx.handle(req, res, u)) return
     }
     /* ---------- 海报墙缩略图：/thumb/<番号>/<poster|fanart> ----------
      * 全尺寸原图（海报可到 1032×1468、大图 2184×1468，单张几百 KB ~ 1MB）直接喂墙会拖慢滚动，
@@ -17254,6 +20103,26 @@ const server = http.createServer((req, res) => {
     if (p === '/api/library/browse') return json(res, libraryBrowse(u.searchParams.get('path') || ''))
     /* 前端自动重载用：返回 index.html 的 mtime；前端轮询发现变化就自动刷新页面，
      * 免去 Mac 版 webview 不认 ⌘R/⌘Q 导致的「改了不生效」。 */
+    /* ---------- 客户端诊断日志（2026-12-15）：前端把点击/异常/起播进度报过来 ----------
+     * POST JSON → 追加到 cache/client-log.jsonl + console.log；GET 回最近 300 行（本机排查用）。 */
+    if (p === '/api/client-log') {
+      const f = path.join(cacheDir(), 'client-log.jsonl')
+      if (req.method === 'POST') {
+        return readBody(req).then(buf => {
+          let line = String(buf || '').slice(0, 4000)
+          try { line = JSON.stringify(JSON.parse(String(buf || ''))) } catch (_) {}
+          line = line.replace(/\s+/g, ' ').slice(0, 2500)
+          const ts = new Date().toISOString()
+          try { fs.mkdirSync(cacheDir(), { recursive: true }); fs.appendFileSync(f, ts + ' ' + line + '\n') } catch (_) {}
+          console.log('[client] ' + ts + ' ' + line.slice(0, 700))
+          return json(res, { ok: true })
+        }).catch(e => json(res, { ok: false, error: String((e && e.message) || e) }))
+      }
+      let txt = ''
+      try { txt = fs.readFileSync(f, 'utf8') } catch (_) {}
+      const lines = txt.trim().split('\n').filter(Boolean).slice(-300)
+      return json(res, { ok: true, lines })
+    }
     if (p === '/api/ui-version') {
       try { const st = fs.statSync(path.join(__dirname, 'index.html')); return json(res, { ok: true, ts: st.mtimeMs }) } catch (_) { return json(res, { ok: false }) }
     }
@@ -17294,6 +20163,122 @@ const server = http.createServer((req, res) => {
     /* 海报悬停预览动图：只回「本地抽帧短片」的清单（codes + file）。
      * 线上动图（JavDB 预览片）走 /api/preview/online，按番号现查（正负都有缓存）。
      * 抽帧参数改版时只需改服务端 PREV_FILE，前端不用跟着改。 */
+    /* ---------- 抽帧任务（缺封面的片子从片源里取 10 帧当剧照 + 封面候选） ----------
+     * GET  /api/frames?scope=all|fc2|guochan  → 状态 + 候选数 + 最近处理完的条目（带 10 帧 URL）
+     * POST /api/frames/start  {scope, codes[], limit}  → 入队（空 codes = 按 scope 选缺封面的）
+     * POST /api/frames/stop                            → 跑完当前这一部就停
+     * POST /api/frames/pick   {code, i, role}          → 把第 i 帧设成 poster / fanart */
+    if (p === '/api/frames') {
+      const scope = String(u.searchParams.get('scope') || 'all')
+      try { frSeedJobs() } catch (_) {}
+      let elig = { all: [], fc2: [], guochan: [] }
+      try { elig = frEligCached() } catch (e) { console.log('[frames] 候选统计失败：' + (e && e.message)) }
+      const jobs = [...FR_JOBS.values()].sort((a, b) => (b.at || 0) - (a.at || 0)).slice(0, 24).map(j => ({
+        code: j.code, title: j.title, state: j.state || 'wait', err: j.err || '',
+        frames: j.frames || [], cover: j.cover || null
+      }))
+      const pick = (elig[scope] || elig.all || [])
+      return json(res, {
+        ok: true, ffmpeg: FFMPEG_OK, on: FR_RUN, cur: FR_CUR, stop: FR_STOP,
+        stat: FR_STAT, queue: FR_QUEUE.length, n: FR_N,
+        counts: { all: (elig.all || []).length, fc2: (elig.fc2 || []).length, guochan: (elig.guochan || []).length, dup: (elig.dup || []).length },
+        cands: pick.slice(0, 40), jobs
+      })
+    }
+    if (p === '/api/frames/start') {
+      ;(async () => {
+        let body = {}
+        try { body = JSON.parse(String(await readBody(req) || '{}')) } catch (_) {}
+        if (FFMPEG_OK === false) return json(res, { ok: false, error: '服务端没有 ffmpeg/ffprobe，抽不了帧' })
+        let codes = (Array.isArray(body.codes) ? body.codes : []).map(c => { const it = frFindItem(c); return it ? String(it.code) : '' }).filter(Boolean)
+        if (!codes.length) {
+          const scope = String(body.scope || 'all')
+          let elig = { all: [], fc2: [], guochan: [] }
+          try { elig = frEligCached() } catch (_) {}
+          codes = (elig[scope] || elig.all || []).map(x => x.code)
+        }
+        /* 手动点名的番号 = 明确要求重抽，即使已抽过也重来；批量则跳过已经抽过的 */
+        const manual = codes.length && Array.isArray(body.codes) && body.codes.length > 0
+        const seen = new Set(FR_QUEUE)
+        let queued = 0
+        for (const c of codes) {
+          if (queued >= FR_MAX_TRY) break
+          if (seen.has(c)) continue
+          if (!manual) {
+            const j = FR_JOBS.get(c)
+            if (j && j.state === 'ok' && (j.frames || []).length) continue
+          }
+          if (!frFindItem(c)) continue
+          FR_QUEUE.push(c); seen.add(c); queued++
+        }
+        if (!FR_RUN) { FR_STAT.total = FR_QUEUE.length; frPump() }
+        else FR_STAT.total = FR_STAT.done + FR_STAT.fail + FR_QUEUE.length
+        return json(res, { ok: true, queued, queue: FR_QUEUE.length, codes: FR_QUEUE.slice(0, 60) })
+      })().catch(e => { try { json(res, { ok: false, error: (e && e.message) || '入队失败' }) } catch (_) {} })
+      return
+    }
+    if (p === '/api/frames/stop') {
+      FR_STOP = true
+      FR_QUEUE = []
+      return json(res, { ok: true })
+    }
+    /* 刮削详情页「随机抽 10 帧」：把可取区间均分 10 段、每段随机取一点抽帧
+     * （与批量补封面的等距抽帧分开存 images/rand01..10.jpg，互不覆盖）。
+     * 返回每帧 { i, t(秒), url }，前端展示缩略图供挑选。 */
+    if (p === '/api/frames/rand') {
+      ;(async () => {
+        let body = {}
+        try { body = JSON.parse(String(await readBody(req) || '{}')) } catch (_) {}
+        const it0 = frFindItem(body.code)
+        if (!it0) return json(res, { ok: false, error: '找不到这个番号' })
+        const code = String(it0.code)
+        if (FFMPEG_OK === false) return json(res, { ok: false, error: '服务端没有 ffmpeg，抽不了帧' })
+        const video = frameSource(it0)
+        if (!video) return json(res, { ok: false, error: '没有可抽的片源（文件不存在 / 网盘未挂载）' })
+        console.log('[frames] 随机抽 10 帧 ▶ ' + code + (v115Rel(it0.relVideo) ? ' [115 中转]' : ' [本地]'))
+        try {
+          const r = await frGrabRandom(code, video)
+          const frames = (r.web || []).slice().sort((a, b) => a.i - b.i)
+          if (!frames.length) return json(res, { ok: false, error: r.err || '抽帧失败' })
+          return json(res, { ok: true, code, n: frames.length, frames })
+        } catch (e) { return json(res, { ok: false, error: (e && e.message) || '抽帧失败' }) }
+      })().catch(() => { try { json(res, { ok: false, error: '抽帧失败' }) } catch (_) {} })
+      return
+    }
+    /* 把随机抽出的第 i 帧（randNN.jpg）直接设为横版主图 / 竖版海报
+     * （竖版海报前端走手动裁剪保存 save-poster，这里也支持 role:'poster' 兜底）。 */
+    if (p === '/api/frames/randpick') {
+      ;(async () => {
+        let body = {}
+        try { body = JSON.parse(String(await readBody(req) || '{}')) } catch (_) {}
+        const it0 = frFindItem(body.code)
+        const code = it0 ? String(it0.code) : ''
+        const idx = Math.max(1, Math.min(FR_N, parseInt(body.i, 10) || 0))
+        const role = body.role === 'poster' ? 'poster' : 'fanart'
+        if (!code) return json(res, { ok: false, error: '缺番号' })
+        try {
+          const r = await frSetCover(code, idx, role, rdName(idx))
+          return json(res, { ok: true, role: r.role, i: r.idx, url: r.url })
+        } catch (e) { return json(res, { ok: false, error: (e && e.message) || '设置失败' }) }
+      })().catch(() => { try { json(res, { ok: false }) } catch (_) {} })
+      return
+    }
+    if (p === '/api/frames/pick') {
+      ;(async () => {
+        let body = {}
+        try { body = JSON.parse(String(await readBody(req) || '{}')) } catch (_) {}
+        const it0 = frFindItem(body.code)
+        const code = it0 ? String(it0.code) : ''
+        const idx = Math.max(1, Math.min(FR_N, parseInt(body.i, 10) || 0))
+        const role = body.role === 'poster' ? 'poster' : 'fanart'
+        if (!code) return json(res, { ok: false, error: '缺番号' })
+        try {
+          const r = await frSetCover(code, idx, role)
+          return json(res, { ok: true, role: r.role, i: r.idx, url: r.url })
+        } catch (e) { return json(res, { ok: false, error: (e && e.message) || '设置失败' }) }
+      })().catch(() => { try { json(res, { ok: false }) } catch (_) {} })
+      return
+    }
     if (p === '/api/previews') {
       if (!previewEnabled()) return json(res, { ok: true, on: false, codes: [], run: { on: false, queue: 0, done: 0, miss: 0, fail: 0 }, file: PREV_FILE })
       const codes = previewScanCodes()
@@ -17391,9 +20376,6 @@ const server = http.createServer((req, res) => {
       })
       return
     }
-    /* ---------- MissAV 在线播放：解析（GET）+ HLS 中转（GET） ---------- */
-    if (p === '/api/missav/play') return handleMissavPlay(req, res, u)
-    if (p.startsWith('/api/missav/hls/')) return missavHlsReq(res, p, u)
     /* 数据源列表（只读）：番号外链排序 + 添加页数据源下拉用（v0.3.0 起界面不再编辑数据源） */
     if (p === '/api/sources') {
       const sd = getSourcesData()
@@ -17413,9 +20395,17 @@ const server = http.createServer((req, res) => {
           sources: sd.sources.map(x => ({
             id: x.id, name: x.name, enabled: !!x.enabled,
             base_url: x.base_url || '', layout: x.layout || '',
-            hits: hits[x.id] || 0, miss: miss[x.id] || 0
+            hits: hits[x.id] || 0, miss: miss[x.id] || 0,
+            /* 数据源卡片（MDC-NG /providers）：CD 徽标读 cooldown_seconds，
+               重试次数按「覆盖开关」决定用站点值还是全局值，搜索模板决定能不能按番号刮 */
+            cooldown_seconds: Number(x.cooldown_seconds) || 0,
+            retry_times: Number(x.retry_times) || 0,
+            retry_times_override: !!x.retry_times_override,
+            retry_effective: srcRetryN(x.id),
+            hasSearch: !!(x.search || '').trim()
           })),
           priorities: sd.priorities,
+          retry: scrapeRetryN(),
           mdcRules: (() => { try { return Object.keys(MDCNG.listRules()).length } catch (_) { return 0 } })()
         })
       }
@@ -17433,16 +20423,64 @@ const server = http.createServer((req, res) => {
               if (byId[id]) byId[id].enabled = !!v
             }
           }
+          /* 站点级重试覆盖（卡片上的「重试 N 次」）：{ retry: { <id>: {n, override} } } */
+          if (body.retryOverride && typeof body.retryOverride === 'object') {
+            for (const [id, v] of Object.entries(body.retryOverride)) {
+              if (!byId[id] || !v) continue
+              const n = Number(v.n)
+              byId[id].retry_times_override = !!v.override
+              byId[id].retry_times = Number.isFinite(n) ? Math.max(0, Math.min(5, Math.round(n))) : 0
+            }
+          }
           CFG.sources = cur.map(x => { const o = Object.assign({}, x); delete o.__file; return o })
           if (body.priorities && typeof body.priorities === 'object') CFG.priorities = cleanPriorities(body.priorities)
+          if (body.retry !== undefined) {
+            const n = Number(body.retry)
+            CFG.scrapeRetry = Number.isFinite(n) ? Math.max(0, Math.min(5, Math.round(n))) : 0
+          }
           try { writeCfg() } catch (e) { return json(res, { ok: false, error: '保存失败：' + e.message }) }
-          return json(res, { ok: true, sources: getSourcesData().sources.map(x => ({ id: x.id, name: x.name, enabled: !!x.enabled })), priorities: getSourcesData().priorities })
+          return json(res, { ok: true, sources: getSourcesData().sources.map(x => ({ id: x.id, name: x.name, enabled: !!x.enabled })), priorities: getSourcesData().priorities, retry: scrapeRetryN() })
         })().catch(() => json(res, { ok: false, error: '保存失败' }))
         return
       }
       res.writeHead(405); return res.end()
     }
-    /* 检查更新（设置 → 关于）：?refresh=1 强制绕开 60 秒缓存；?cur=x.y.z 留给原生壳传自己的版本。
+    /* 站点连通性测试（对齐 MDC-NG /providers 的「测试全部」和卡片上的「测试」）
+     * POST /api/sources/test  body { ids?: [站点 id] }（不给 ids = 全测）
+     * 判据只说「站还活着」：2xx/3xx/401/403 都算通（401/403 只是拦爬虫/要登录），
+     * 5xx、超时、DNS/连接错算不通。结果给前端的绿/黄/红点用。 */
+    if (p === '/api/sources/test') {
+      if (req.method !== 'POST') { res.writeHead(405); return res.end() }
+      ;(async () => {
+        let body = {}
+        try { body = JSON.parse((await readBody(req)).toString('utf8') || '{}') } catch (_) {}
+        const all = getSourcesData().sources
+        const want = Array.isArray(body.ids) && body.ids.length ? new Set(body.ids.map(String)) : null
+        const targets = all.filter(x => (want ? want.has(x.id) : true) && (x.base_url || ''))
+        const one = async (s) => {
+          const t0 = Date.now()
+          const ac = new AbortController()
+          const timer = setTimeout(() => { try { ac.abort() } catch (_) {} }, 9000)
+          try {
+            const hdrs = { 'user-agent': s.user_agent || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122 Safari/537.36' }
+            if (s.cookies) hdrs.cookie = s.cookies
+            const r = await fetch(s.base_url, { method: 'GET', headers: hdrs, redirect: 'follow', signal: ac.signal })
+            const status = r.status
+            try { await r.body?.cancel?.() } catch (_) {}
+            const ms = Date.now() - t0
+            /* 401/403/429 = 站点活着但在拦我们 → 「通但被拦」，前端显示黄点 */
+            const reach = status < 500
+            return { id: s.id, name: s.name, ok: reach, blocked: status === 401 || status === 403 || status === 429, status, ms }
+          } catch (e) {
+            return { id: s.id, name: s.name, ok: false, blocked: false, status: 0, ms: Date.now() - t0, err: (e && e.name === 'AbortError') ? '超时（9s）' : String((e && e.message) || e).slice(0, 120) }
+          } finally { clearTimeout(timer) }
+        }
+        const list = await Promise.all(targets.map(one))
+        return json(res, { ok: true, at: Date.now(), list })
+      })().catch(e => json(res, { ok: false, error: String((e && e.message) || e) }))
+      return
+    }
+    /* 启动提示 / 更新检查
      * ⚠ 别放进 handleActorApi —— 那张白名单是刮削 / 115 那批业务接口的地盘，走那边要同时改
      * 两处（白名单 + GET 放行），而且它内部是 switch 分发，漏了就静默 404（本次就是这么踩的）。 */
     if (p === '/api/boot-notice') {
@@ -17473,20 +20511,20 @@ const server = http.createServer((req, res) => {
         p === '/api/audit/codec' || p === '/api/audit/report' || p === '/api/audit/report/save' ||
         p === '/api/gap/actor' || p === '/api/disk' ||
         p === '/api/actor/scrape' || p === '/api/actor/save' || p === '/api/actor/sync' ||
-        p === '/api/actor/merge' ||
+        p === '/api/actor/merge' || p === '/api/actor/tidy' || p === '/api/actor/enrich' || p === '/api/actor/gfriends' ||
         p === '/api/actor/probe' || p === '/api/actor/pick-avatar' ||
         p === '/api/library' || p === '/api/library/add' || p === '/api/library/remove' || p === '/api/library/rescan' ||
         p === '/api/sources/media' || p === '/api/srchealth' || p === '/api/srchealth/probe' ||
         p === '/api/sites' || p === '/api/sites/save' || p === '/api/sites/del' || p === '/api/sites/hit' || p === '/api/sites/icon' || p === '/api/sites/probe' ||
         p === '/api/sites/icons/refresh' || p === '/api/sites/icons/candidates' || p === '/api/sites/img' ||
-        p === '/api/library/matchCode' || p === '/api/library/bindCode' || p === '/api/lib/hide' ||
+        p === '/api/library/matchCode' || p === '/api/library/bindCode' || p === '/api/lib/hide' || p === '/api/lib/virtual-skip' ||
         p === '/api/watch' || p === '/api/watch/del' || p === '/api/watch/done' ||
         p === '/api/userdata' ||
         p === '/api/movie/delete' ||
         p === '/api/backup' || p === '/api/login' ||
         p === '/api/favorites' || p === '/api/subscriptions' || p === '/api/subscriptions/feed' || p === '/api/jdbcodes' ||
         p === '/api/jdbcuncensored' ||
-        p === '/api/online/status' || p === '/api/online/proxy' || p === '/api/online/direct' || p === '/api/online/image' || p === '/api/online/config' || p === '/api/online/playlines' ||
+        p === '/api/online/status' || p === '/api/online/proxy' || p === '/api/online/direct' || p === '/api/online/image' || p === '/api/online/config' ||
         p === '/api/online/detail' || p === '/api/online/reviews' || p === '/api/online/board' || p === '/api/online/search' || p === '/api/online/actor' ||
         p === '/api/online/actor_movies' ||
         p === '/api/online/dirs' || p === '/api/online/entity' ||
@@ -17494,14 +20532,17 @@ const server = http.createServer((req, res) => {
         p === '/api/online/news' || p === '/api/online/news_detail' || p === '/api/online/related' ||
         p === '/api/online/revstream' || p === '/api/online/series_rec' ||
         p === '/api/115/config' || p === '/api/115/test' || p === '/api/115/push' || p === '/api/115/tasks' || p === '/api/115/dirs' || p === '/api/115/watch' ||
-        p.startsWith('/api/115/lib') ||
+        p.startsWith('/api/115/lib') || p.startsWith('/api/115/qr') ||
         /* WebDAV / 光鸭网盘（config 是 GET+POST，lib 同；test/lib/add/lib/remove 只 POST） */
         p === '/api/webdav/config' || p.startsWith('/api/webdav/') ||
         p === '/api/guangya/config' || p.startsWith('/api/guangya/') ||
-        p === '/api/subs' || p === '/api/subs/get') {
+        p === '/api/subs' || p === '/api/subs/get' ||
+        p === '/api/mdcx/lookup') {
       if (req.method !== 'POST' &&
         !(p === '/api/config' && req.method === 'GET') && !(p === '/api/prefs' && req.method === 'GET') &&
         !(p === '/api/actor/merge' && req.method === 'GET') &&
+        !(p === '/api/actor/tidy' && req.method === 'GET') && !(p === '/api/actor/enrich' && req.method === 'GET') && !(p === '/api/actor/gfriends' && req.method === 'GET') &&
+        !(p === '/api/lib/virtual-skip' && req.method === 'GET') &&
         !(p === '/api/rank/status' && req.method === 'GET') &&
         !(p === '/api/roster/sync' && req.method === 'GET') &&
         !(p === '/api/audit/deadlink' && req.method === 'GET') &&
@@ -17515,6 +20556,7 @@ const server = http.createServer((req, res) => {
         !(p === '/api/favorites' && req.method === 'GET') &&
         !(p === '/api/subscriptions' && req.method === 'GET') &&
         !(p === '/api/subscriptions/feed' && req.method === 'GET') &&
+        !(p === '/api/mdcx/lookup' && req.method === 'GET') &&
         !(p === '/api/jdbcodes' && req.method === 'GET') &&
         !(p === '/api/jdbcuncensored' && req.method === 'GET') &&
         !(p.startsWith('/api/online/') && req.method === 'GET') &&
@@ -17522,6 +20564,7 @@ const server = http.createServer((req, res) => {
         !(p === '/api/115/dirs' && req.method === 'GET') &&
         !(p === '/api/115/lib' && req.method === 'GET') &&
         !(p === '/api/115/lib/browse' && req.method === 'GET') &&
+        !(p === '/api/115/lib/tree' && req.method === 'GET') &&
         !(p === '/api/115/lib/stream' && req.method === 'GET') &&
         !(p === '/api/115/lib/prefetch' && req.method === 'GET') &&
         !(p === '/api/webdav/config' && req.method === 'GET') &&
@@ -17551,7 +20594,7 @@ const server = http.createServer((req, res) => {
         (p === '/api/scrape/history' && req.method === 'GET')
       /* 队列端点两种方法都要：GET 查状态 / POST 暂停·继续·清空·插队·移除。
        * ⚠️ 别把它塞进 isGet —— 那样 POST 会被 405 挡掉（改队列管理时踩过）。 */
-      const bothWays = p === '/api/scrape/queue'
+      const bothWays = p === '/api/scrape/queue' || p === '/api/scrape/actors'
       if (!bothWays && (isGet ? req.method !== 'GET' : req.method !== 'POST')) { res.writeHead(405); return res.end() }
       handleActorApi(req, res, p).catch(e => json(res, { ok: false, error: e.message }))
       return
@@ -17565,9 +20608,12 @@ const server = http.createServer((req, res) => {
       if (req.method !== 'POST') { res.writeHead(405); return res.end() }
       return json(res, scScanCancel())
     }
-    /* 定向扫描：POST /api/scan/scope { kind:'115'|'guangya'|'webdav', acct:<账号号>, key:<cid|path> }
+    /* 定向扫描：POST /api/scan/scope { kind:'115'|'guangya'|'webdav', acct:<账号号>, key:<cid|path>, path?, name? }
      * 「已收录目录」列表里每个目录旁的 ⟳ 按钮 → 只重扫这一个根，其它来源不碰。
      * key 按来源查 roots（115 按 cid、dav/光鸭 按 path），查不到就明确报错。
+     * 2026-12-17：115 也支持任意**子目录**（浏览弹层里的「⟳ 扫这里」）—— 这时 key 是该目录 cid，
+     *   path 是它在 115 里的完整路径（从网盘根算起）。只允许落在某个已收录根里面（含根自身），
+     *   否则扫进来的条目不属于任何收录根，下一轮又会被清掉。
      * ⚠ 2026-10-14：**用户点名动作优先** —— 有扫描在跑时先把它取消掉再跑定向，
      *   否则定向请求只能挂在 pendingScope 后面干等（全量扫 115 整树要十几分钟，
      *   用户点了 ⟳ 半天没反应，看起来就是「按钮点不了」）。 */
@@ -17576,19 +20622,36 @@ const server = http.createServer((req, res) => {
       ;(async () => {
         let body = ''
         try { body = await readBody(req) } catch (_) {}
-        let kind = '', key = '', acct = 1
+        let kind = '', key = '', acct = 1, subPath = '', subName = ''
         try {
           const b = JSON.parse(String(body || '{}'))
           kind = String(b.kind || ''); key = String(b.key || '')
           acct = Math.max(1, parseInt(b.acct, 10) || 1)
+          subPath = String(b.path || ''); subName = String(b.name || '')
         } catch (_) {}
+        const np115 = s => String(s || '').replace(/^\/+|\/+$/g, '')
         let root = null
-        if (kind === '115') root = v115Roots(acct).find(r => String(r.cid) === key.replace(/[^\d]/g, '')) || null
-        else if (kind === 'guangya' || kind === 'webdav') {
+        let why = ''
+        if (kind === '115') {
+          const ck = String(key).replace(/[^\d]/g, '')
+          root = v115Roots(acct).find(r => String(r.cid) === ck) || null
+          if (!root && ck && np115(subPath)) {
+            const sp = np115(subPath)
+            const host = v115Roots(acct).find(r => { const q = np115(r.path); return !q || sp === q || sp.indexOf(q + '/') === 0 })
+            if (host) root = { cid: ck, name: subName || sp.split('/').pop() || ck, path: sp, acct }
+            else why = '这个目录不在已收录的媒体库目录内 —— 先把它的上级目录收进媒体库，或对一个已收录目录点 ⟳'
+          }
+        } else if (kind === 'guangya' || kind === 'webdav') {
           const np = s => String(s || '').replace(/^\/+|\/+$/g, '')
           root = davRoots(kind, acct).find(r => np(r.path) === np(key)) || null
+          if (!root && np(subPath)) {
+            const sp = np(subPath)
+            const host = davRoots(kind, acct).find(r => { const q = np(r.path); return !q || sp === q || sp.indexOf(q + '/') === 0 })
+            if (host) root = { path: sp, name: subName || sp.split('/').pop() || sp, acct }
+            else why = '这个目录不在已收录的媒体库目录内 —— 先把它的上级目录收进媒体库，或对一个已收录目录点 ⟳'
+          }
         }
-        if (!root) return json(res, { ok: false, error: '找不到这个已收录目录（可能刚被移出，刷新一下列表）' })
+        if (!root) return json(res, { ok: false, error: why || '找不到这个已收录目录（可能刚被移出，刷新一下列表）' })
         root = Object.assign({}, root, { acct })
         /* 抢占：取消正在跑的那一轮，等它真正停下（每个可中断点最多 10s 收手）再起定向扫描 */
         let preempted = false
@@ -17614,6 +20677,16 @@ const server = http.createServer((req, res) => {
       return
     }
     if (p === '/' || p === '/index.html') return sendFile(req, res, path.join(UI_ROOT, 'index.html'))
+    /* ---------- 单条完整详情（2026-12-14）----------
+     * data.json?lite=1 为了首屏瘦身，裁掉了 webSamples(剧照) 与 plot(简介) —— 两项合计占整份
+     * 响应的一半以上。详情页打开时用这个接口按番号补回来（单条几 KB，远比整份 1.66MB 划算）。 */
+    if (p === '/api/item') {
+      const c0 = bare(String(u.searchParams.get('code') || ''))
+      if (!c0) return json(res, { ok: false, error: '缺少番号' })
+      const it = itemByCode(c0)
+      if (!it) return json(res, { ok: false, error: '库里没有这个番号' })
+      return json(res, { ok: true, item: it })
+    }
     if (p === '/data.json') {
       if (u.searchParams.has('rescan')) rescan()
       // 扫描未完成时返回占位数据（scanning 标记），前端轮询 /api/scan 显示进度；合并在线刮削的虚拟条目
@@ -17623,25 +20696,66 @@ const server = http.createServer((req, res) => {
        *   而前端每次进媒体库、每次刷新都会拉一次。指纹 = 生成时间 + 内存修改次数 + 是否扫描中
        *   + 条目数 + 隐藏集合；命中直接吐上次那份 gzip buffer（<5ms）。 */
       const hs0 = hiddenSet()
+      /* ?lite=1：首屏瘦身版（裁掉剧照/简介等卡片用不到的字段，见下方裁剪块）。
+       * 指纹里带 L/F 标识，两版各自缓存 gzip，互不覆盖。 */
+      const isLite = u.searchParams.get('lite') === '1'
+      /* 2026-12-15：在线刮削的虚拟条目不在 DATA 里（每次现读 cache/movies），新刮/移除一部时
+       * generated、DATA_REV、payload.items.length 全都不变 → 旧 payKey 会把上一份 gzip 缓存
+       * 原样吐回（实测新刮 IPX-416 后带 gzip 的响应仍是旧的 5142 条、没有新片，非 gzip 才正常）。
+       * 所以先把虚拟条目取出来，把它们的指纹并入 payKey。 */
+      const virtAll = scrapedVirtualItems()
+      const virtSig = crypto.createHash('md5').update(virtAll.map(v => v.code + '@' + v.mtime).join(',')).digest('hex').slice(0, 12)
       const payKey = String(payload.generated || 0) + '|' + DATA_REV + '|' + (SCAN.running ? 1 : 0) + '|' +
-        (payload.items ? payload.items.length : 0) + '|' + [...hs0].sort().join(',')
+        (payload.items ? payload.items.length : 0) + '|' + [...hs0].sort().join(',') + '|' + virtAll.length + '|' + virtSig + (isLite ? '|L' : '|F')
       const wantGz = /\bgzip\b/.test(req.headers['accept-encoding'] || '')
-      if (wantGz && PAY_GZ.key === payKey && PAY_GZ.buf) {
+      /* ── ETag + 304（2026-12-14）──
+       * 以前这里是 no-store：浏览器每次刷新都必须完整重下 1.66MB(gzip)，这就是
+       * 「文字数据有时候加载很慢」的主因。数据本来就有 payKey 指纹（生成时间+修改次数+
+       * 扫描态+条目数+隐藏集合），直接拿它算弱 ETag，没变就回 304 空响应。
+       * 不用 no-store 也不用长 max-age：private,no-cache = 允许存但每次回源校验，
+       * 既保证「重扫/换图后立刻看到新数据」，又让未变更时零传输。 */
+      const dEtag = 'W/"dj' + crypto.createHash('md5').update(payKey).digest('hex').slice(0, 16) + '"'
+      const dCache = 'private, no-cache'
+      if (String(req.headers['if-none-match'] || '').split(',').map(x => x.trim()).includes(dEtag)) {
+        res.writeHead(304, { ETag: dEtag, 'Cache-Control': dCache, Vary: 'Accept-Encoding' })
+        return res.end()
+      }
+      const gzK = isLite ? 'lkey' : 'key', gzB = isLite ? 'lbuf' : 'buf'
+      if (wantGz && PAY_GZ[gzK] === payKey && PAY_GZ[gzB]) {
         res.writeHead(200, {
           'Content-Type': MIME['.json'], 'Content-Encoding': 'gzip',
-          'Content-Length': PAY_GZ.buf.length, 'Cache-Control': 'no-store', 'Vary': 'Accept-Encoding'
+          'Content-Length': PAY_GZ[gzB].length, 'Cache-Control': dCache, 'ETag': dEtag, 'Vary': 'Accept-Encoding'
         })
-        return res.end(PAY_GZ.buf)
+        return res.end(PAY_GZ[gzB])
       }
       // 同番号多版本合并（破解/中字/无码归为一条，files 带全部文件）
       const merged = groupByCode(payload.items || [])
       // 在线刮削的虚拟条目：本地已有该番号时不再重复一条（数据已由 enrichFromCache 并进本地条目）
       const haveCode = new Set(merged.map(x => bare(x.code)))
-      payload = Object.assign({}, payload, { items: merged.concat(scrapedVirtualItems().filter(v => !haveCode.has(bare(v.code)))) })
+      payload = Object.assign({}, payload, { items: merged.concat(virtAll.filter(v => !haveCode.has(bare(v.code)))) })
       /* 隐藏标记：影片库默认不显示这些条目（设置里勾「显示已隐藏」可看回并恢复） */
       const hs = hs0
       if (hs.size) payload.items.forEach(it => { if (hs.has(bare(it.code))) it.hidden = true })
       if (SCAN.running) payload.scanning = true
+      /* ?lite=1 首屏瘦身：只留卡片/筛选/播放必需字段。
+       * 裁掉 webSamples(剧照，占整份 43%)、plot(简介 8%)、scrapeSource/scrapeTitle/fp/pick 等，
+       * 实测 4.6MB → 约 1.8MB，gzip 后 1.66MB → ~0.6MB。详情页用 /api/item 补回剧照与简介。 */
+      if (isLite) {
+        payload = Object.assign({}, payload, {
+          lite: true,   // 明确告知前端：这批条目缺 webSamples/plot，详情页需按需补
+          items: payload.items.map(x => ({
+            code: x.code, title: x.title, scrapeTitle: x.scrapeTitle,
+            uncensored: x.uncensored, cd: x.cd, subtitle: x.subtitle, tags: x.tags,
+            year: x.year, studio: x.studio, series: x.series, publisher: x.publisher, director: x.director,
+            actors: x.actors, genres: x.genres, release: x.release, runtime: x.runtime,
+            size: x.size, mtime: x.mtime,
+            relVideo: x.relVideo, files: x.files,
+            webPoster: x.webPoster, webFanart: x.webFanart, relPoster: x.relPoster, relFanart: x.relFanart,
+            virtual: x.virtual, scraped: x.scraped, scrapedAt: x.scrapedAt, pending: x.pending,
+            scrapeFields: x.scrapeFields, hidden: x.hidden, trashed: x.trashed, lid: x.lid
+          }))
+        })
+      }
       const s = JSON.stringify(payload)
       /* 必须用异步 gzip：同步版每次请求要占住事件循环 ~90ms，
        * 正好和视频流式读盘抢主线程，边看边翻页会卡顿。 */
@@ -17651,15 +20765,15 @@ const server = http.createServer((req, res) => {
       if (wantGz) {
         return zlib.gzip(Buffer.from(s), { level: payload.scanning ? 3 : 6 }, (err, b) => {
           if (err || !b) { res.writeHead(500); return res.end('gzip error') }
-          if (!payload.scanning) PAY_GZ = { key: payKey, buf: b }
+          if (!payload.scanning) { PAY_GZ[gzK] = payKey; PAY_GZ[gzB] = b }
           res.writeHead(200, {
             'Content-Type': MIME['.json'], 'Content-Encoding': 'gzip',
-            'Content-Length': b.length, 'Cache-Control': 'no-store', 'Vary': 'Accept-Encoding'
+            'Content-Length': b.length, 'Cache-Control': dCache, 'ETag': dEtag, 'Vary': 'Accept-Encoding'
           })
           res.end(b)
         })
       }
-      res.writeHead(200, { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-store' })
+      res.writeHead(200, { 'Content-Type': MIME['.json'], 'Cache-Control': dCache, 'ETag': dEtag })
       return res.end(s)
     }
     /* 女优名册：把本地附加名册（名册外的女优）合并到末尾再回传；没有附加记录就落到下面的静态直出 */
@@ -17739,6 +20853,26 @@ const server = http.createServer((req, res) => {
     }
     if (p.startsWith('/media/')) {
       const rel = p.slice('/media/'.length)
+      /* 诊断日志（2026-12-15）：每个媒体请求的到达 / 应答码 / 耗时 / UA 一行一条，
+       * 用户那边「点播放没反应」时看 docker logs 就知道请求到底到没到 NAS、卡在哪。 */
+      try {
+        const _mt0 = Date.now()
+        const _ua = String(req.headers['user-agent'] || '').replace(/\s+/g, ' ').slice(0, 70)
+        const _tail = rel.replace(/^.*\//, '').slice(0, 60)
+        console.log('[media] → ' + req.method + ' ' + _tail + ' range=' + (req.headers.range || '-') + ' ua=' + _ua)
+        const _wh = res.writeHead.bind(res)
+        let _mlogged = false
+        res.writeHead = function (code, hdrs) {
+          if (!_mlogged) {
+            _mlogged = true
+            try {
+              const loc = hdrs && (hdrs.Location || hdrs.location)
+              console.log('[media] ← ' + code + (loc ? ' → ' + String(loc).slice(0, 50) : '') + ' ' + (Date.now() - _mt0) + 'ms ' + _tail)
+            } catch (_) {}
+          }
+          return _wh(code, hdrs)
+        }
+      } catch (_) {}
       /* HEAD 只问元信息，绝不能去流整个文件（2026-10-16）：
        * 原来 HEAD 一律走 GET 那条路 —— 115 会去取直链、再把整个 14GB 拉回来（客户端永远等不到响应，
        * 实测 curl -I 12 秒零返回）；WebDAV / 本地大文件同理（Node 会照样把文件读完，只是不回 body）。
@@ -17780,6 +20914,11 @@ process.on('uncaughtException', err => console.error('[uncaught]', err.code || '
 process.on('unhandledRejection', err => console.error('[unhandledRejection]', (err && err.message) || err))
 
 server.listen(PORT, '0.0.0.0', () => {
+  /* 启动后尽快把离线资料条目缓存暖起来：首次 /data.json 不用再现场遍历 5000+ 个 meta.json
+   * （NAS 上冷读要 1~2 秒）。此时前端还在播开屏动画，互相不抢。 */
+  setTimeout(() => {
+    try { const t0 = Date.now(); const n = scrapedVirtualItems().length; console.log(`[perf] 离线条目缓存预热完成 ${n} 条 ${Date.now() - t0}ms`) } catch (_) {}
+  }, 300)
   repairImageRoles().catch(e => console.log('[img-fix] 执行出错：' + e.message))                 // 老缓存图片角色错乱一次性修复（异步分批，不堵启动）
   repairSplitCovers().catch(e => console.log('[img-fix] 合拼封面拆分出错：' + e.message))     // 无竖版海报 + 合拼封面 → 自动拆分
   console.log('┌─────────────────────────────────────────┐')
@@ -17796,10 +20935,18 @@ server.listen(PORT, '0.0.0.0', () => {
   }
   console.log(`  按 Ctrl+C 停止`)
   /* 缩略图预热：起来 8s 后（等首屏那波请求先跑完）趁闲把整库铺一遍，只在队列空时干活 */
-  setTimeout(() => { try { thumbWarmStart() } catch (e) { console.log('[thumb] 预热启动失败：' + e.message) } }, 8000)
+  /* 延到启动 60 秒后再开始预热：容器刚起来那阵子用户正在开首屏，别和他抢 CPU；
+   * 预热是后台一次性任务，晚一分钟开始不影响任何功能。 */
+  setTimeout(() => { try { thumbWarmStart() } catch (e) { console.log('[thumb] 预热启动失败：' + e.message) } }, 60000)
   /* 部署完自动拉头像：等扫描稳定后首轮，之后每 12h 补一次新增（开关 设置→autoAvatar） */
   setTimeout(() => avatarBackfillOnce('boot').catch(() => {}), 15000)
   setInterval(() => avatarBackfillOnce('timer').catch(() => {}), 12 * 3600 * 1000).unref()
+  /* 空壳演员资料补全（2026-12-17）：启动 60s 后一次（避开首屏），之后每 6h 检查一遍 */
+  setTimeout(() => actorEnrichOnce('boot').catch(() => {}), 60000)
+  setInterval(() => actorEnrichOnce('timer').catch(() => {}), 6 * 3600 * 1000).unref()
+  /* Gfriends 头像库批量补缺（只补本地没有头像且未锁定的演员；每轮上限 50，12h 一轮） */
+  setTimeout(() => gfriendsBackfillOnce('boot').catch(() => {}), 180000)
+  setInterval(() => gfriendsBackfillOnce('timer').catch(() => {}), 12 * 3600 * 1000).unref()
   /* 115 推送自动认领：恢复上次没盯完的任务（服务重启不丢） */
   w115Load()
   /* 悬停预览：清单版本对不上（旧版单段 5s）→ 先清旧文件，再让 schedulePreviews 整批重排 */
