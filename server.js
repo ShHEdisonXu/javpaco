@@ -11519,6 +11519,10 @@ function scFailDigest(tried) {
   else hint = '可以换数据源重试，或直接粘贴该番号的详情页网址。'
   return { cat, text: parts.join('、') || '没有任何站点返回可用信息', hint }
 }
+/* 刮削请求超时（2026-12-19）：MDCx 用 10s，本项目原来 45s —— 外网不通时每个源空等 45s，
+ * 多源聚合 + 边扫边刮把事件循环堵死，前端轮询连续超时才报「连接中断」。压到 15s，
+ * 与 MDCx 同量级但给 NAS 出口留余量；env JAVPACO_SCRAPE_TIMEOUT 可覆盖（单位毫秒）。 */
+const SC_HTTP_TIMEOUT = Math.max(5000, Number(process.env.JAVPACO_SCRAPE_TIMEOUT) || 15000)
 function scLog(S, s) {
   S.log.push(`[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${s}`)
   if (S.log.length > 200) S.log.shift()
@@ -11603,7 +11607,7 @@ function scOnce(url, opts = {}) {
     const clearDead = () => { if (deadTimer) { clearInterval(deadTimer); deadTimer = null } }
     const finOK = v => { if (settled) return; settled = true; clearGuard(); clearDead(); rel(); resolve(v) }
     const finErr = e => { if (settled) return; settled = true; clearGuard(); clearDead(); rel(); reject(e) }
-    guard = setTimeout(() => finErr(new Error('timeout（守卫超时）')), (Number(opts.deadline) || 45000) + 4000)
+    guard = setTimeout(() => finErr(new Error('timeout（守卫超时）')), (Number(opts.deadline) || SC_HTTP_TIMEOUT) + 4000)
     const doReq = () => {
       let deadline = null
       let rq = null
@@ -11619,7 +11623,7 @@ function scOnce(url, opts = {}) {
       } catch (e) { finErr(e); return }
       // 硬性总时限：25s 的 setTimeout 是"空闲超时"，响应慢速细流会不断重置它导致永久挂起
       // （airav/missav 经代理时出现过单请求挂 10+ 分钟），所以再加一个不看重活动的墙钟上限
-      deadline = setTimeout(() => { try { rq.destroy(new Error('timeout')) } catch (_) {}; rel() }, opts.deadline || 45000)
+      deadline = setTimeout(() => { try { rq.destroy(new Error('timeout')) } catch (_) {}; rel() }, opts.deadline || SC_HTTP_TIMEOUT)
       /* 在飞的这几十条连接也要能被「停止」立刻掐掉（见 clearDead 注释） */
       if (opts._dead) deadTimer = setInterval(() => {
         if (!opts._dead()) return
@@ -11684,7 +11688,9 @@ async function scFetch(url, opts = {}) {
   /* 单个资源的总时限：域名闸 + 多次重定向 + 双通道重试叠加起来，scFetch 最坏能拖到几分钟，
    * 一部片子十几个资源串行下去就足以让队列停滞。这里再压一层上限（图片更短，看图而不是出字）。
    * _dead：上层任务已被判定卡死/中止时快速放弃，别继续占着网络资源。 */
-  const totalMs = Number(opts.totalMs) || (opts.bin || opts.img ? 70000 : 120000)
+  /* 2026-12-19：HTML 类总时限 120s → 60s（配合单跳 15s：域名闸+重试+多跳叠加也够用，
+   * 但外网不通时不再让一部片子空等两分钟）。图片/二进制仍 70s（带宽瓶颈，不动）。 */
+  const totalMs = Number(opts.totalMs) || (opts.bin || opts.img ? 70000 : Math.max(60000, SC_HTTP_TIMEOUT * 4))
   const deadlineAt = Date.now() + totalMs
   for (let hop = 0; hop < 5; hop++) {
     if (opts._dead && opts._dead()) throw new Error('任务已放弃（超时或已中止）')
@@ -11701,8 +11707,11 @@ async function scFetch(url, opts = {}) {
     }
     /* javpaco 双通道补丁(2026-09-28)：默认路径（代理 或 白名单直连）整体失败时，
      * 自动换另一条路再试一次：默认走代理的源 → 换直连；默认直连（白名单内，如 missav）
-     * 的源 → 强制走代理（绕过白名单）。与 mnGetFollow 的「代理优先+直连兜底」同思路。 */
-    if (!rs) {
+     * 的源 → 强制走代理（绕过白名单）。与 mnGetFollow 的「代理优先+直连兜底」同思路。
+     * 2026-12-19：403/412 是 WAF 指纹拦截，换代理/直连没用（出口换了指纹没换），
+     * 只有 TLS 指纹伪装能解 —— 这种情况跳过换通道，直接进下面的 TLS 兜底，省一轮空等。 */
+    const wafHit = rs && (rs.status === 403 || rs.status === 412)
+    if (!rs && !wafHit) {
       if (opts._dead && opts._dead()) throw new Error('任务已中止')   // 已中止就别再换通道重试
       let alt = null
       try {
@@ -11715,13 +11724,14 @@ async function scFetch(url, opts = {}) {
     /* TLS 指纹兜底(MDCX 网络层)：Node/OpenSSL 指纹被 WAF 挡成 403/412，或两条通道都失败时，
      * 走宿主 curl_cffi(curl-impersonate) 用 Chrome/Safari 指纹重试。图片走常规通道即可(图床一般不拦)，
      * 只对 HTML 页兜底，避免 base64 传大图。_noTls 可让个别内部请求显式跳过。 */
+    const wafNow = !!(rs && (rs.status === 403 || rs.status === 412))
     if (!opts._noTls && !opts.bin && !opts.img && tlsFetchReady() &&
-        (!rs || rs.status === 403 || rs.status === 412)) {
+        (!rs || wafNow)) {
       if (opts._dead && opts._dead()) throw new Error('任务已中止')
       try {
         const t = await tlsFetchOnce(cur, {
           method: opts.method, hdrs: opts.hdrs, body: opts.body,
-          deadline: Math.min(Number(opts.deadline) || 30000, Number(opts.totalMs) || 120000)
+          deadline: Math.min(Number(opts.deadline) || SC_HTTP_TIMEOUT, Number(opts.totalMs) || 60000)
         })
         if (t && t.status !== 403 && t.status !== 412) rs = t
         else if (t) mnFetch.lastErr = 'TLS指纹也被拦(http ' + t.status + ')'
@@ -12195,9 +12205,9 @@ async function scMdcCandidate(code, c, rule, S = SCRAPE) {
       return decode(r.buf)
     }, log),
     // 单源整体兜底：规则可能带多个搜索地址/预热请求，逐请求限时之外再封个总顶，
-    // 超时记为"未命中"继续下一个源，不让整个刮削队列卡死。总顶压到 45s（与通用路径 scOnce 的
-    // deadline 对齐）—— 一个源若连 45s 都拿不到数据，再等也没意义，只会把整批拖死。
-    new Promise(s => setTimeout(() => s({ ok: false, reason: '抓取超时（45s）' }), 45000))
+    // 超时记为"未命中"继续下一个源，不让整个刮削队列卡死。总顶 = 单跳超时 + 6s（够一次单跳 +
+    // 一次通道/指纹兜底），约 21s。原来 45s 太宽松：外网不通时每个源白等 45s，整批被拖死。
+    new Promise(s => setTimeout(() => s({ ok: false, reason: '抓取超时（' + Math.round((SC_HTTP_TIMEOUT + 6000) / 1000) + 's）' }), SC_HTTP_TIMEOUT + 6000))
   ])
   if (!res || !res.ok) return { parsed: null, reason: (res && res.reason) || '规则执行失败', rule }
   const parsed = scMdcToParsed(res.fields, res.usedUrl)
