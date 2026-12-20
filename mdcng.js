@@ -124,6 +124,17 @@ function splitNumber(code) {
 /* jav_number_format：mdc-ng 对「搜索用的番号」做的规范化 */
 function fmtNumber(code, fmt) {
   fmt = fmt || {}
+  const src = String(code || '').trim()
+  /* X-ART 三段日期番号（X-ART-13-05-10 / x-art.19.11.03）：通用 splitNumber 只认一段横杠，
+   * 会把 serial_name 切成 'X-ART-13-05-'、serial_number=10，拼回时变成 X-ART-13-05--10
+   * （双横杠），JavBus/avsox 全 404。统一按 JavBus 口径的横杠格式输出。 */
+  const xart = src.match(/^X-ART[-.]\d{2}[-.]\d{2}[-.]\d{2}$/i)
+  if (xart && !fmt.only_number) {
+    let out = src.replace(/\./g, '-').toUpperCase()          // 点分 → 横杠，JavBus 口径
+    if (fmt.with_dash === false) out = out.replace(/-/g, '')
+    if (fmt.case === 'lower' || fmt.case === 'lowercase') out = out.toLowerCase()
+    return out
+  }
   const { serial_name, serial_number } = splitNumber(code)
   let out
   if (fmt.only_number) out = String(serial_number)

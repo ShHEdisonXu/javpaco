@@ -2343,7 +2343,10 @@ const DEFAULT_PRIORITIES = {
    * fc2cmadb（无 CF、匿名 200 直连可达，字段齐全）。 */
   jav_fc2:       ['Fc2', 'fc2cmadb', 'Javdb', 'freejavbt', 'avsox', 'Mmtv', 'airav_io', 'miss_av'],
   cn:            ['Madouqu', 'Madou', 'xiao_huang_shu', 'Mmtv'],
-  ea:            ['ThePornDB'],
+  /* 欧美：MDCx website_oumei = theporndb,javdb,javbus,hdouban。ThePornDB 需要 API key（没配时
+   * scMakeCand 直接跳过），光靠它一条链等于空链。补上有 mdc-ng 规则的聚合源兜底——X-ART 这类
+   * 欧美番号在 JavBus/JavDB 欧美区有收录；javdb 线上源（需 token）会在 by_fields 之外再补。 */
+  ea:            ['ThePornDB', 'Javbus', 'avsox', 'airav_io', 'freejavbt', 'miss_av'],
   /* MDCX 字段专人分工：标题/简介找中文聚合站，封面找官方源，演员/标签找 Javbus 系 */
   by_fields: {
     Title: ['airav_io', 'dmm', 'Mgstage', 'Javbus', 'jav321'],
@@ -12137,13 +12140,24 @@ function mdcCategoryOf(code) {
   const s = MDCNG.splitNumber(raw)
   const name = String(s.serial_name || '').toUpperCase()
   const bareN = raw.replace(/[^A-Z0-9]/g, '')
+  /* 归一化名：去掉横杠/点再比无码前缀。原写法 name.startsWith(p.replace(/[^A-Z0-9]/g,''))
+   * 只去了前缀的横杠、没去 name 的横杠，导致 TOKYO-HOT-123（name=TOKYO-HOT）、
+   * XXX-AV-21350（name=XXX-AV）这类带横杠番号全部匹配失败、被误判成有码去撞 DMM/JavBus。
+   * 对齐 MDCx is_uncensored：两边都归一化再比。 */
+  const nameFlat = name.replace(/[^A-Z0-9]/g, '')
   if (/^FC2/i.test(name) || /^FC2/.test(bareN)) return 'jav_fc2'
   if (/^\d{6}[_-]\d{1,3}$/.test(raw)) return 'jav_uncensored'          // 100323_01 这类无码编号
-  if (MDC_UNCENSORED_PREFIX.some(p => name.startsWith(p.replace(/[^A-Z0-9]/g, '')))) return 'jav_uncensored'
+  /* 东京热 n1234 / k1234（MDCx is_uncensored 第一条 re.match(r"n\d{4}")）：
+   * 库内 278 个 N#### 之前 name=N、不在前缀表 → 全被误判有码。单字母+4位数字即判无码。 */
+  if (/^[NK]\d{4}$/.test(raw)) return 'jav_uncensored'
+  if (MDC_UNCENSORED_PREFIX.some(p => nameFlat.startsWith(p.replace(/[^A-Z0-9]/g, '')))) return 'jav_uncensored'
   /* Hey動画系：本生素人TV（HONNAMATV-xxx）/ provider 号（4083-xxx）走无码链 */
   if (/^(?:HONNAMATV|HEYDOUGA|4083)$/.test(name)) return 'jav_uncensored'
   if (mdcIsCnCode(name)) return 'cn'
-  if (/^[A-Z]+\.\d{2}\.\d{2}$/.test(raw) || /^(EP|S)\d+$/i.test(name)) return 'ea'
+  /* 欧美 X-ART：MDCx 认点分三段（x-art.19.11.03）；本项目库里还有横杠三段（X-ART-13-05-10），
+   * 两者都归 ea。裸大写 XART 也认（去横杠后）。 */
+  if (/^[A-Z]+\.\d{2}\.\d{2}$/.test(raw) || /^(EP|S)\d+$/i.test(name) ||
+      /^X-?ART[-.]\d{2}[-.]\d{2}[-.]\d{2}$/i.test(raw)) return 'ea'
   const sn = String(s.serial_number || '')
   for (const k of MDC_AMATEUR_KEYWORDS) {
     const kk = k.replace(/-/g, '')
@@ -12665,8 +12679,13 @@ async function scSaveImages(dir, parsed, S = SCRAPE) {
      *   正在飞的十几张图照跑不误，界面卡在「正在停止」几十秒 —— 实测卡在 60% 五分钟没动。
      * raw：要拿「跟完跳转后的最终地址」——DMM 图床 cid 不存在时是 302 到 now_printing/noimage，
      * 光看下载到的字节认不出来，看最终地址一枪毙命（bpp 判据是第二道保险）。 */
+    /* 2026-12-20：单张图总顶 70s→15s（对齐 MDCx 图片快失败）。原 dl() 用 scFetch 默认 img 70s，
+     * 一批 8~12 张并发里只要有一张卡满 70s，整批就等它；海报/主图/剧照多批叠加，
+     * 下载图片阶段 pct 固定 62、看门狗只看 phase/pct/log 行数 → 5 分钟无推进判死「卡住」。
+     * 图片体积都小，15s 足够图床响应（含一次通道切换/指纹兜底）；外网不通时快速放弃换下一张，
+     * 一部片子的图片阶段从最坏十几分钟压到 1~2 分钟。 */
     const r = await scFetch(url, {
-      bin: true, raw: true, hdrs: { referer: url }, img: true, deadline: 30000,
+      bin: true, raw: true, hdrs: { referer: url }, img: true, deadline: 12000, totalMs: 15000,
       _dead: () => !!(S && (S.dead || S.stop))
     })
     const finalUrl = String((r && r.url) || url)
