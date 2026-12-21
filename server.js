@@ -12908,7 +12908,7 @@ async function scSaveOne(dir, cands, role) {
   let bytes = 0
   try { bytes = fs.statSync(dst).size } catch (_) {}
   scLog(SCRAPE, label + '换源：' + best.sz.w + '×' + best.sz.h + ' ← ' + best.u.split('/').pop())
-  return { url: web(role + '.jpg'), w: best.sz.w, h: best.sz.h, bytes }
+  return { url: web(role + '.jpg'), w: best.sz.w, h: best.sz.h, bytes, srcUrl: best.u || '' }
 }
 
 async function scrapeAsync(job) {
@@ -19154,6 +19154,112 @@ function localSourceForCode(code) {
     return json(res, {
       ok: true, src, has, title: r.title || '',
       sourcesAll: scrapeSourcesOverview(code, m)
+    })
+  }
+  /* 一键补图（2026-12-22）：给「有元数据 · 无封面」的番号补封面/主图，可反复点「再补几次」。
+   * 背景：这类番号 meta 里 picture 候选往往是空的（刮削时只拿到文字、图片阶段失败或没跑），
+   * 单靠本地候选补不出来。所以每点一次都重新走一遍：①并发重抓候选源的图片候选 ②DMM 图床
+   * （cid 爆破 + 番号猜）③meta 里历史候选 —— 汇总后用 scSaveOne 下载校验落盘，写回 meta。
+   * 反爬/超时是概率性的，多补几次就有机会命中；每次调用都重新抓，天然实现「再补几次」。
+   * 入参 {code}；返回 {poster, fanart, size, src, attempts}。 */
+  if (p === '/api/scrape/fill-images') {
+    const code = String(body.code || '').trim()
+    if (!code) return json(res, { ok: false, error: '缺少番号' })
+    const m = readMovieCache(code)
+    if (!m || !m.fields) return json(res, { ok: false, error: '这部影片还没有元数据，请先刮削一次' })
+    const dir = path.join(cacheDir(), 'movies', code.replace(/[^\w.-]/g, '_'))
+    const t0 = Date.now()
+    m.imgFillAttempts = (Number(m.imgFillAttempts) || 0) + 1
+    const attempt = m.imgFillAttempts
+
+    /* ① 历史候选（meta 里之前各源/手动补图留下的，零成本先试） */
+    const oldP = [], oldF = []
+    try {
+      for (const s of Object.values(m.sourceData || {})) {
+        for (const u of (s.posterCands || [])) if (u && oldP.indexOf(u) < 0) oldP.push(u)
+        for (const u of (s.fanartCands || [])) if (u && oldF.indexOf(u) < 0) oldF.push(u)
+      }
+      for (const c of ((m.fieldCands || {}).poster || [])) if (c && c.v && oldP.indexOf(c.v) < 0) oldP.push(c.v)
+      for (const c of ((m.fieldCands || {}).fanart || [])) if (c && c.v && oldF.indexOf(c.v) < 0) oldF.push(c.v)
+    } catch (_) {}
+
+    /* ② 并发重抓候选源拿新图片候选（只关心图片，标题等文字字段不覆盖；跳过 javdb 线上源走它自己的通道） */
+    const freshP = [], freshF = []
+    try {
+      const cands = scCandidatesMulti(code).slice(0, 10)   // 最多 10 个源，避免长时间阻塞
+      const got = await Promise.all(cands.map(async c => {
+        try { return await scTryCandidate(code, c) } catch (_) { return null }
+      }))
+      const knownCids = []
+      for (const r of got) {
+        if (!r) continue
+        for (const u of (r.posterCands || [])) if (u && freshP.indexOf(u) < 0) freshP.push(u)
+        for (const u of (r.fanartCands || [])) if (u && freshF.indexOf(u) < 0) freshF.push(u)
+        for (const u of (r.posterCands || []).concat(r.fanartCands || [])) {
+          const cid = scDmmCidOf(u)
+          if (cid && knownCids.indexOf(cid) < 0) knownCids.push(cid)
+        }
+      }
+      /* ③ DMM 图床：站点给的 cid 反推优先；没有就按番号猜 + 前缀爆破（老片 cid 带厂商前缀时靠它） */
+      let probeCid = ''
+      if (!knownCids.length) { try { probeCid = await scDmmResolveCid(code) } catch (_) {} }
+      const dmmK = scDmmCandsFromCids(knownCids.slice(0, 3))
+      const dmmP = probeCid ? scDmmCandsFromCids([probeCid]) : { poster: [], fanart: [] }
+      const dmmG = scDmmCdnCands(code)
+      for (const u of dmmP.poster.concat(dmmK.poster, dmmG.poster)) if (u && freshP.indexOf(u) < 0) freshP.push(u)
+      for (const u of dmmP.fanart.concat(dmmK.fanart, dmmG.fanart)) if (u && freshF.indexOf(u) < 0) freshF.push(u)
+    } catch (_) {}
+
+    /* 下载落盘：已有图时把旧 URL 也放进候选最前（scSaveOne 按面积择优，绝不会降级成更小的图）。
+     * 若某类已经有图且这次没补到更大的，scSaveOne 会返回旧图对应的文件——这里用 force 语义：
+     * 无图才强制写；已有图时仅当补到更大图才更新（通过比较返回的 bytes 与旧图 bytes 不可靠，改用
+     * scSaveOne 返回的新尺寸 vs 旧 meta 尺寸）。 */
+    const result = { poster: '', fanart: '', size: {}, src: {} }
+    const fill = async role => {
+      const oldUrl = m.images && m.images[role]
+      const oldMeta = (m.images && m.images[role + 'Meta']) || {}
+      const cands = (role === 'poster' ? oldP.concat(freshP) : oldF.concat(freshF))
+        .filter(Boolean)
+      if (!cands.length) return
+      /* scSaveOne 会无条件 rename 覆盖 role.jpg；已有旧图时先备份，补到更小的就还原，避免降级 */
+      const dstFile = path.join(dir, 'images', role + '.jpg')
+      let bakFile = ''
+      try { if (oldUrl && fs.existsSync(dstFile)) { bakFile = dstFile + '.fillbak'; fs.copyFileSync(dstFile, bakFile) } } catch (_) {}
+      try {
+        const one = await scSaveOne(dir, cands.slice(0, 16), role)
+        const bigger = !oldUrl || (one.w * one.h > (Number(oldMeta.w) || 0) * (Number(oldMeta.h) || 0))
+        if (!bigger && bakFile) { try { fs.copyFileSync(bakFile, dstFile) } catch (_) {} }
+        if (bigger) {
+          m.images[role] = one.url
+          const isDmm = /(^|\.)(awsimgsrc|pics)\.dmm\.(co\.jp|com)$/i.test((() => { try { return new URL(one.srcUrl || '').hostname } catch (_) { return '' } })())
+          m.images[role + 'Src'] = isDmm ? 'DMM' : '一键补图'
+          m.images[role + 'Meta'] = { w: one.w, h: one.h, bytes: one.bytes }
+          result[role] = one.url
+          result.size[role] = one.w + '×' + one.h
+          result.src[role] = m.images[role + 'Src']
+        } else {
+          result.size[role] = (Number(oldMeta.w) || 0) + '×' + (Number(oldMeta.h) || 0)
+          result.kept = (result.kept || []).concat(role)
+        }
+      } catch (_) {}
+      finally { if (bakFile) { try { fs.unlinkSync(bakFile) } catch (_) {} } }
+    }
+    await fill('poster')
+    await fill('fanart')
+    m.images = m.images || {}
+    m.imgFillAt = new Date().toISOString()
+    m.scrapedAt = new Date().toISOString()   // 改版本号，详情页封面立即刷新
+    try {
+      fs.mkdirSync(path.dirname(movieCacheFile(code)), { recursive: true })
+      writeMovieCacheFile(code, m)
+    } catch (e) { return json(res, { ok: false, error: '写入失败：' + e.message }) }
+    mirrorMeta(code); patchDataItem(code)
+    const gotAny = !!(result.poster || result.fanart)
+    return json(res, {
+      ok: true, code, attempts: attempt, dur: Date.now() - t0,
+      gotAny, poster: result.poster, fanart: result.fanart,
+      size: result.size, src: result.src, kept: result.kept || [],
+      images: m.images
     })
   }
   /* 字段级单独重刮（2026-12-14）：只抓指定源 / 指定字段，把结果写入候选池，不覆盖当前值。
