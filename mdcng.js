@@ -135,6 +135,14 @@ function fmtNumber(code, fmt) {
     if (fmt.case === 'lower' || fmt.case === 'lowercase') out = out.toLowerCase()
     return out
   }
+  /* 东京热 N####/K####（单字母+4位数字）：JavBus 详情页 URL 就是 /N0035（无横杠），
+   * 通用 splitNumber 会切成 serial_name=N、serial_number=0035，拼回成 N-0035 → 404。
+   * 这类番号统一按原样输出（字母不大写化以外保持原串），确保 /{number} 直连命中。 */
+  if (/^[NK]\d{4}$/i.test(src) && !fmt.only_number) {
+    let out = src.toUpperCase()
+    if (fmt.case === 'lower' || fmt.case === 'lowercase') out = out.toLowerCase()
+    return out
+  }
   const { serial_name, serial_number } = splitNumber(code)
   let out
   if (fmt.only_number) out = String(serial_number)

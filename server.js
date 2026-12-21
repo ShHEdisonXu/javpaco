@@ -12124,8 +12124,11 @@ const MDC_UNCENSORED_PREFIX = ['CARIB', 'CARIBBEAN', '1PONDO', '10MUSUME', 'HEYZ
  *     去撞 dmm/javbus 全灭，根本没轮到国产链（Madouqu）→ 全军覆没。
  *   · 误伤：startsWith('MD') 把 MDVR(麻豆VR) 归成国产、startsWith('MAD') 把 MADV 归成国产。
  * 改成「番号主体（serial_name）整词匹配」：短前缀必须精确命中，长前缀才允许 startsWith。 */
+/* MDB 已从本表移除（2026-12-21）：库内 MDB-801/877/940/949 经 JavBus 证实是日本 BAZOOKA
+ * 总集篇（有码），不是国产；留在国产表会走 cn 链（仅 4 源、不含 javbus/jav321）导致全灭。
+ * 移除后走 jav_censored 链可正常命中。 */
 const MDC_CN_EXACT = new Set([
-  'MD', 'MAD', 'MDX', 'MDL', 'MDS', 'MDSJ', 'MDHS', 'MDCM', 'MDSR', 'MDJ', 'MDB', 'MDM', 'MDC', 'MDUS',
+  'MD', 'MAD', 'MDX', 'MDL', 'MDS', 'MDSJ', 'MDHS', 'MDCM', 'MDSR', 'MDJ', 'MDM', 'MDC', 'MDUS',
   '91CM', '91PORN', 'MADOU', 'SWAG', 'TWAV', 'XN', 'FALENO-CH',
   'BLX', 'TZ', 'MM', 'XSJ', 'MSD', 'FSOG', 'MFK', 'MXB', 'MCY', 'MLT', 'DS', 'PME', 'PMS', 'PMC'
 ])
