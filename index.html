@@ -30393,6 +30393,18 @@ window.setAutoDlMax = async function () {
   /* ================= 刮削日志：scrapeLog + scrapeTried 合成 ================= */
   function tdLogHtml(m) {
     var out = []
+    /* DMM 源「文字抓取失败但图床补图成功」判定：图片真来自 DMM 图床 + scrapeTried 里 dmm 记了失败。
+     * 两件事在面板里是两条独立记录（dmm 源显示未命中、图片来源却写 DMM），用户容易误会成
+     * 「dmm 没刮到」，所以在 dmm 那一行旁边补一个绿色「图床补图✓」标记讲清楚。 */
+    var _im0 = m.images || {}
+    var dmmImgFilled = (_im0.posterSrc === 'DMM' || _im0.fanartSrc === 'DMM') &&
+      ((Array.isArray(m.scrapeTried) ? m.scrapeTried : []).some(function (r) {
+        return /^dmm$/i.test(String(r.id || '')) && !r.ok
+      }))
+    var FILL = '<span class="td-imgfill" title="DMM 详情页是 JS 渲染 + 地域封锁，文字抓不到；但封面/主图已按番号从 DMM 图床直链补齐">图床补图✓</span>'
+    var fillOf = function (isDmmLine) {
+      return (dmmImgFilled && isDmmLine) ? FILL : ''
+    }
     /* ① 有 scrapeLog 的（今天之后刮的）：原始逐行日志，最详细 */
     var logs = Array.isArray(m.scrapeLog) ? m.scrapeLog : []
     logs.forEach(function (line) {
@@ -30400,7 +30412,8 @@ window.setAutoDlMax = async function () {
       var msg = t ? t[2] : String(line)
       var bad = /失败|✕|错误|超时|403|未找到|没有/.test(msg)
       var good = /✓|完成|成功|命中/.test(msg)
-      out.push({ t: t ? t[1] : '', msg: msg, cls: bad ? 'bad' : good ? 'good' : '' })
+      /* 只在「dmm 明确说了改走图床补图」的那行加标记，别在 6 行 dmm 提示里重复刷屏 */
+      out.push({ t: t ? t[1] : '', msg: msg, cls: bad ? 'bad' : good ? 'good' : '', fill: fillOf(/\bdmm\b/i.test(msg) && /图床直链|补封面|补主图/.test(msg)) })
     })
     /* ② 没有 scrapeLog 的老任务：用 scrapeTried（每部都持久化）合成「每个源试了什么、为何失败」 */
     if (!out.length) {
@@ -30411,7 +30424,8 @@ window.setAutoDlMax = async function () {
         out.push({
           t: '',
           msg: (r.ok ? '✓ ' : '✕ ') + tdSrcName(r.id) + (r.ok ? '：命中' : '：' + (r.reason || '未命中')),
-          cls: r.ok ? 'good' : 'bad'
+          cls: r.ok ? 'good' : 'bad',
+          fill: fillOf(/^dmm$/i.test(String(r.id || '')))
         })
       })
       var okN = tried.filter(function (r) { return r.ok }).length
@@ -30423,7 +30437,7 @@ window.setAutoDlMax = async function () {
     return out.map(function (r) {
       return '<li class="td-log' + (r.cls ? ' ' + r.cls : '') + '">' +
         (r.t ? '<span class="td-log-t">' + r.t + '</span>' : '') +
-        '<span class="td-log-m">' + tdEsc(r.msg) + '</span></li>'
+        '<span class="td-log-m">' + tdEsc(r.msg) + (r.fill || '') + '</span></li>'
     }).join('')
   }
 
@@ -30857,6 +30871,7 @@ window.setAutoDlMax = async function () {
     '.td-badge.fail{background:rgba(var(--accent-rgb),.16);color:#ffb3b3;cursor:help}',
     '.td-badge.wait{background:rgba(76,194,255,.16);color:#4cc2ff}',
     '.td-badge.nocover{background:rgba(255,196,84,.16);color:#ffd58a}',
+    '.td-imgfill{display:inline-block;margin-left:7px;font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(70,209,125,.16);color:#46d17d;white-space:nowrap;cursor:help;vertical-align:middle}',
     '.td-rand{margin:12px 20px 0;border:1px solid rgba(255,255,255,.09);border-radius:9px;background:rgba(255,255,255,.025);padding:10px 12px}',
     '.td-rand-h{display:flex;align-items:center;gap:10px;justify-content:space-between;margin-bottom:8px}',
     '.td-rand-h .td-sect{margin:0;display:flex;flex-direction:column;gap:2px}',
