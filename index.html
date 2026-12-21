@@ -3153,6 +3153,9 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || /^(localh
   .att .op.primary:hover { background: rgba(255,107,107,.15); }
   .att .op.danger { color: var(--text-dim); }
   .att .op.danger:hover { color: #ff9c9c; border-color: rgba(255,120,120,.4); }
+  .att .op.fill { color: #7fe0ae; border-color: rgba(70,209,125,.34); }
+  .att .op.fill:hover { background: rgba(70,209,125,.15); border-color: rgba(70,209,125,.6); color: #b6f5d1; }
+  .att .op.fill[disabled] { opacity: .6; cursor: wait; }
   .att .c-ops .op + .op { margin-left: 5px; }
   .att .bar-mini { display: inline-block; width: 46px; height: 4px; border-radius: 3px; background: rgba(255,255,255,.12); overflow: hidden; vertical-align: middle; margin-right: 6px; }
   .att .bar-mini i { display: block; height: 100%; background: linear-gradient(90deg,#4cc2ff,#7ad0ff); }
@@ -6231,6 +6234,7 @@ setTimeout(function () { try { window.__jpBootFlush() } catch (_) {} }, 9000)
             <span class="atx-state" id="atxState">队列空闲</span>
             <span class="atx-grow"></span>
             <button class="atx-btn primary" id="atxRetryAll" onclick="__retryAllFailed()" title="把历史里所有失败的番号逐条重新排队（会先清掉它们已有的离线数据）">⟳ 重试全部失败</button>
+            <button class="atx-btn" id="atxFillNoCover" style="display:none" onclick="__fillAllNoCover()" title="对「有元数据 · 无封面」的番号逐条补图（多来源重试，可反复点）">⇣ 补全部无封面</button>
             <button class="atx-btn" id="addClearBtn" style="display:none" onclick="addClearDone()" title="只移除已经跑完（成功/失败）的记录，排队中和正在跑的保留">清空已完成</button>
           </div>
           <!-- 页内批量进度（粘贴一整批 → 开始刮削时显示；服务端队列在刮时由 paintScrapeDetail 让位） -->
@@ -28944,6 +28948,78 @@ window.setAutoDlMax = async function () {
     __taskPoll()
   }
 
+  /* ---- 有元数据 · 无封面：一键补图（2026-12-22）----
+   * 入口按用户要求从详情页移到任务列表（每行操作列 + 筛选栏「补全部无封面」按钮）。
+   * 服务端 /api/scrape/fill-images 多途径重试（DMM 图床 + 各站点 + cid 爆破），
+   * 反爬/超时是概率性的，可反复点这个按钮「再补几次」。补图是长请求（抓 10 个源），不设短超时。 */
+  window.__taskFillImg = async function (code, btn) {
+    if (!code) return
+    if (btn) { btn.disabled = true; btn.textContent = '⏳补图' }
+    try {
+      var r = await (await fetch('/api/scrape/fill-images', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: code })
+      })).json()
+      if (!r || !r.ok) { toast('✕ 补图失败 · ' + code + '：' + ((r && r.error) || '未知错误')); return }
+      var got = []
+      if (r.poster) got.push('竖版 ' + ((r.size && r.size.poster) || ''))
+      if (r.fanart) got.push('横版 ' + ((r.size && r.size.fanart) || ''))
+      var msg = got.length
+        ? ('✓ ' + code + ' 补到 ' + got.join('、') + '（第 ' + r.attempts + ' 次）')
+        : (code + ' 这次没补到，可再点一次「补图」重试')
+      toast(msg)
+      /* 强制列表重拉 history：补图后图片落盘，服务端hasImg 会变 true，该行自动
+         从「有元数据·无封面」变成「成功」。清掉 10s 节流时间戳让下一轮立即重拉。 */
+      window.__atHistAt = 0
+      __taskPoll()
+    } catch (e) {
+      toast('✕ 补图请求失败 · ' + code + '：' + (e.message || '网络错误'))
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '⇣补图' }
+    }
+  }
+
+  /* ---- 一键补全部「有元数据 · 无封面」----
+   * 串行逐条补（并发会把服务端打爆），每条之间留间隔；结束后统一提示并刷新列表。 */
+  var _fillAllBusy = false
+  window.__fillAllNoCover = async function () {
+    if (_fillAllBusy) return
+    var list = []
+    try {
+      var hd = await (await fetch('/api/scrape/history?limit=100000', { cache: 'no-store' })).json()
+      var seen = {}
+      ;((hd && hd.list) || []).forEach(function (h) {
+        if (!h || !h.ok || h.state === 'queued') return
+        if (window.atHasImg && window.atHasImg(h)) return   // 有封面的跳过
+        var k = String(h.code || '')
+        if (!k || seen[k]) return
+        seen[k] = 1; list.push(k)
+      })
+    } catch (e) { toast('读取无封面列表出错：' + (e.message || '网络错误')); return }
+    if (!list.length) { toast('没有「有元数据 · 无封面」的任务'); return }
+    if (!(await jpConfirm('对 ' + list.length + ' 条「有元数据 · 无封面」逐条补图？\n每条要抓多个源，可能要几分钟；补到就变「成功」，可反复点再补几次。', '补全部 (' + list.length + ')', '取消'))) return
+    _fillAllBusy = true
+    var b = document.getElementById('atxFillNoCover')
+    var old = b ? b.textContent : ''
+    var okN = 0, badN = 0
+    for (var i = 0; i < list.length; i++) {
+      if (b) { b.disabled = true; b.textContent = '补图中 ' + (i + 1) + '/' + list.length }
+      try {
+        var r = await (await fetch('/api/scrape/fill-images', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: list[i] })
+        })).json()
+        if (r && r.ok && (r.poster || r.fanart)) okN++; else badN++
+      } catch (_) { badN++ }
+      await new Promise(function (res) { setTimeout(res, 300) })
+    }
+    _fillAllBusy = false
+    if (b) { b.disabled = false; b.textContent = old }
+    toast('补图完成：' + okN + ' 条补到图' + (badN ? '，' + badN + ' 条这次没补到（可再点一次）' : ''))
+    window.__atHistAt = 0
+    __taskPoll()
+  }
+
   /* ---- 队列状态条的暂停 / 清空 / 停止正在刮的 ---- */
   /* 当前正在刮的番号：4 个并发 worker（runningTasks）+ 手动单跑（scraping）。
    * ⚠️ 队列模式下全局 SCRAPE 永远不 running，只看 d.scraping 会漏掉全部并发任务 ——
@@ -29294,6 +29370,19 @@ window.setAutoDlMax = async function () {
           rab.style.display = failRows.length ? '' : 'none'
           rab.textContent = '⟳ 重试全部失败（' + failRows.length + '）'
         }
+        /* 「补全部无封面」按钮：有「有元数据·无封面」的番号才显示，并带条数（去重） */
+        var fnb = document.getElementById('atxFillNoCover')
+        if (fnb) {
+          var ncSeen = {}, ncN = 0
+          ;((hd && hd.list) || []).forEach(function (hh) {
+            if (!hh || !hh.ok || hh.state === 'queued' || window.atHasImg(hh)) return
+            var kk = String(hh.code || '')
+            if (!kk || ncSeen[kk]) return
+            ncSeen[kk] = 1; ncN++
+          })
+          fnb.style.display = ncN ? '' : 'none'
+          fnb.textContent = '⇣ 补全部无封面（' + ncN + '）'
+        }
         /* 首次进入不再「按内容自动落位」到某一组：MDC-NG 的刮削记录默认就是全部，
            自动筛到失败/排队反而让人以为别的记录丢了。只在用户上次手动选过时才恢复。 */
         if (!window.__atInitDone) {
@@ -29638,6 +29727,11 @@ window.setAutoDlMax = async function () {
       var ops = '<button class="op" onclick="event.stopPropagation();openTaskDetail(\'' + esc(r.code) + '\',' + (r.at || 0) + ')">详情</button>'
       if (r.state === 'wait') ops = '<button class="op" onclick="event.stopPropagation();__taskFront(\'' + esc(r.code) + '\')">队首</button>' + ops
       if (r.state === 'fail' || r.state === 'ok' || r.state === 'nocover') {
+        /* 一键补图（2026-12-22）：无封面的行直接在列表里补，不用点进详情页。
+           反爬/超时是概率性的，可反复点这个按钮「再补几次」。 */
+        if (r.state === 'nocover') {
+          ops += '<button class="op fill" title="从 DMM 图床 + 各站点多途径重试补封面/主图，可反复点" onclick="event.stopPropagation();__taskFillImg(\'' + esc(r.code) + '\',this)">⇣补图</button>'
+        }
         ops += '<button class="op primary" onclick="event.stopPropagation();__taskRetry(\'' + esc(r.code) + '\',\'' + esc(r.via || '') + '\')">重试</button>'
         ops += '<button class="op danger" onclick="event.stopPropagation();__taskRemove(\'' + esc(r.code) + '\',' + (r.at || 0) + ')">删除</button>'
       }
@@ -30390,50 +30484,6 @@ window.setAutoDlMax = async function () {
    * 同族的 tdEditMeta / tdRetry 都挂了 window，别只补一半。 */
   window.tdSaveEdits = tdSaveEdits
 
-  /* ================= 一键补图（2026-12-22）=================
-   * 有元数据但缺封面时，服务端多途径重试（DMM 图床 + 各站点 + cid 爆破）补封面/主图。
-   * 反爬/超时是概率性的，可反复点「再补几次」。补图是长请求（抓 10 个源），故意不设短超时。 */
-  var tdFillBusy = false
-  window.tdFillImages = function () {
-    if (tdFillBusy) { tdToast('正在补图，请稍候…'); return }
-    tdFillBusy = true
-    var btn = document.getElementById('tdFillBtn')
-    var hint = document.getElementById('tdFillHint')
-    var oldBtn = btn ? btn.innerHTML : ''
-    if (btn) { btn.disabled = true; btn.textContent = '⏳ 补图中（约 30~90 秒）…' }
-    if (hint) { hint.textContent = '正在并发重抓 DMM 图床与各站点图片候选，别关页面…' }
-    fetch('/api/scrape/fill-images', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code: _td.code })
-    }).then(function (r) { return r.json() }).then(function (r) {
-      tdFillBusy = false
-      if (!r.ok) {
-        if (btn) { btn.disabled = false; btn.innerHTML = oldBtn }
-        if (hint) { hint.textContent = '补图失败：' + (r.error || '未知错误') }
-        tdToast('✕ ' + (r.error || '补图失败'))
-        return
-      }
-      var got = []
-      if (r.poster) got.push('竖版封面 ' + (r.size && r.size.poster || ''))
-      if (r.fanart) got.push('横版主图 ' + (r.size && r.size.fanart || ''))
-      var msg = got.length
-        ? ('✓ 已补到 ' + got.join('、') + '（第 ' + r.attempts + ' 次尝试）')
-        : ((r.kept && r.kept.length) ? '这次没找到更大的图，已有图保留；可再点一次重试' : '这次没补到图，可再点「再补几次」重试（反爬/超时是概率性的）')
-      tdToast(msg)
-      if (hint) { hint.textContent = msg }
-      /* 补到图就刷新详情页（重新拉 meta，封面立即出现）；没补到也刷新一次以更新尝试次数。
-       * 必须先清 metaFor 缓存守卫，否则 tdLoadMeta 直接 return 不重拉。 */
-      _td.metaFor = ''
-      if (typeof tdLoadMeta === 'function') tdLoadMeta(document.getElementById('taskDetail'))
-      else if (typeof openTaskDetail === 'function') openTaskDetail(_td.code, _td.rec && _td.rec.at)
-    }).catch(function (e) {
-      tdFillBusy = false
-      if (btn) { btn.disabled = false; btn.innerHTML = oldBtn }
-      if (hint) { hint.textContent = '补图请求失败：' + e.message }
-      tdToast('✕ 补图请求失败：' + e.message)
-    })
-  }
-
   /* ================= 刮削日志：scrapeLog + scrapeTried 合成 ================= */
   function tdLogHtml(m) {
     var out = []
@@ -30629,14 +30679,6 @@ window.setAutoDlMax = async function () {
 
     /* 竖版封面（无则占位）；横版主图紧随其下 —— 横版可点开原图，索引对应 allReg（图集顺序 [竖版, 横版, ...剧照]）。
        竖版封面本身点开的是**裁剪器**：用横版主图裁一张竖版，保存后覆盖这张（用户要求，2026-10-19）。 */
-    /* 一键补图（2026-12-22）：有元数据却没封面时，在图片区给个按钮，多途径重试补封面/主图。
-     * 反爬/超时是概率性的，可反复点「再补几次」。补到图后自动刷新本页。 */
-    var noCover = !im.poster || !im.fanart
-    var fillBtn = noCover
-      ? '<div class="td-fillbar" id="tdFillBar"><button class="td-btn primary" id="tdFillBtn" onclick="tdFillImages()">' +
-        (im.poster || im.fanart ? '⇣ 一键补另一张' : '⇣ 一键补图') + '</button>' +
-        '<span class="td-fill-hint" id="tdFillHint">元数据已刮到但图缺失，点此从 DMM 图床 + 各站点多途径重试补齐</span></div>'
-      : ''
     var imgL = '<div class="td-imgpair">'
     imgL += '<div class="td-imgcell">' +
       (im.poster
@@ -30651,7 +30693,7 @@ window.setAutoDlMax = async function () {
       '<span class="td-imglab">横版主图' + (tdSize('fanart') ? ' · ' + tdSize('fanart') : '') + '</span></div>'
     imgL += '</div>'
 
-    var hero = '<div class="td-hero"><div class="td-hero-l">' + imgL + fillBtn +
+    var hero = '<div class="td-hero"><div class="td-hero-l">' + imgL +
       edHtml + dimHtml + '</div>' +
       '<div class="td-hero-r"><h2 class="td-title">' + tdEsc(title) + '</h2>' +
       '<div class="td-subline">' +
@@ -30924,10 +30966,6 @@ window.setAutoDlMax = async function () {
     '.td-badge.wait{background:rgba(76,194,255,.16);color:#4cc2ff}',
     '.td-badge.nocover{background:rgba(255,196,84,.16);color:#ffd58a}',
     '.td-imgfill{display:inline-block;margin-left:7px;font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(70,209,125,.16);color:#46d17d;white-space:nowrap;cursor:help;vertical-align:middle}',
-    '.td-fillbar{display:flex;align-items:center;gap:10px;margin:8px 0 4px;padding:7px 9px;border-radius:7px;background:rgba(76,194,255,.08);border:1px solid rgba(76,194,255,.18)}',
-    '.td-fillbar .td-btn{font-size:12px;white-space:nowrap}',
-    '.td-fillbar .td-btn:disabled{opacity:.7;cursor:wait}',
-    '.td-fill-hint{font-size:11px;color:#8fb8cf;line-height:1.4}',
     '.td-rand{margin:12px 20px 0;border:1px solid rgba(255,255,255,.09);border-radius:9px;background:rgba(255,255,255,.025);padding:10px 12px}',
     '.td-rand-h{display:flex;align-items:center;gap:10px;justify-content:space-between;margin-bottom:8px}',
     '.td-rand-h .td-sect{margin:0;display:flex;flex-direction:column;gap:2px}',

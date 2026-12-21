@@ -19254,6 +19254,9 @@ function localSourceForCode(code) {
       writeMovieCacheFile(code, m)
     } catch (e) { return json(res, { ok: false, error: '写入失败：' + e.message }) }
     mirrorMeta(code); patchDataItem(code)
+    /* 清「封面现状」memo（histHasCover 有 30s 缓存）：补图后必须让下次 history 立即重查盘，
+       否则前端重拉到的还是补图前的「无封面」，该行不会变回「成功」（2026-12-22）。 */
+    try { HIST_COVER.map.delete(code) } catch (_) {}
     const gotAny = !!(result.poster || result.fanart)
     return json(res, {
       ok: true, code, attempts: attempt, dur: Date.now() - t0,
