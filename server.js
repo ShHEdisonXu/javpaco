@@ -12319,6 +12319,8 @@ function scFieldOrder(field, pri, cat) {
   /* JavDB 线上源永远排在最末：只补别的源缺的字段（很多 FC2 / 无码片只有它有封面），
    * 不抢已配置站点的优先级。字段值 / 图片缺它一个就能补齐。 */
   if (!seq.includes('javdb')) seq.push('javdb')
+  /* JavTrailers 文字兜底源同样垫底：只在其它源都没给某个字段时补上，不抢已有站点优先级 */
+  if (!seq.includes('javtrailers')) seq.push('javtrailers')
   return seq
 }
 /* 从多源结果里为某字段挑值：按优先级取第一个有值的源 */
@@ -12911,6 +12913,76 @@ async function scSaveOne(dir, cands, role) {
   return { url: web(role + '.jpg'), w: best.sz.w, h: best.sz.h, bytes, srcUrl: best.u || '' }
 }
 
+/* ---------- 元数据全灭时的 JavTrailers 文字兜底（2026-12-23） ----------
+ * DMM 独占的 mono/dvd 版（如 CJOD-555 / HMN-939 / MDBK-447）详情页在 NAS 出口被 FANZA
+ * 地域封锁（302 → not-available-in-your-region），其余 12 个源又没收录；javtrailers.com
+ * 这几部都有完整文字且 NAS 直连 200，故在其它源全灭时按 5 位补零 cid 补抓一次。
+ * 严格核对 DVD ID 防模糊假阳性；返回与 scParsePage 同构的结果，让后续「合并字段 →
+ * 下载图片 → 成功入库」链路照常走通，图片仍由候选池优先选 DMM 图床高清原图。 */
+async function scJavTrailersFallback(code, S) {
+  const s = MDCNG.splitNumber(code)
+  if (!s.serial_name || !/^\d+$/.test(s.serial_number || '') || /^\d{6}$/.test(s.serial_name)) return null
+  const cid = s.serial_name.toLowerCase().replace(/[^a-z0-9]/g, '') + String(s.serial_number).padStart(5, '0')
+  const url = 'https://javtrailers.com/video/' + cid
+  const html = await scFetch(url, {
+    hdrs: { 'user-agent': 'Mozilla/5.0' },
+    _dead: () => !!(S && (S.dead || S.stop)), totalMs: 20000
+  })
+  if (typeof html !== 'string' || html.length < 1000) return null
+  const norm = t => scText(t || '').replace(/\s+/g, ' ').trim()
+  /* 信息区结构固定：<p><span class="font-weight-bold">字段名:</span> 值或若干 <a> 徽章</p> */
+  const pairs = {}
+  for (const m of html.matchAll(/<p\b[^>]*>\s*<span\b[^>]*>([^<]+?):\s*<\/span>([\s\S]*?)<\/p>/gi)) {
+    const k = norm(m[1]).toLowerCase()
+    const links = [...m[2].matchAll(/<a\b[^>]*>([\s\S]*?)<\/a>/gi)].map(x => norm(x[1])).filter(Boolean)
+    const val = links.length ? links.join('、') : norm(m[2])
+    if (k && val) pairs[k] = { val, links }
+  }
+  const get = k => (pairs[k] && pairs[k].val) || ''
+  const linksOf = k => (pairs[k] && pairs[k].links) || []
+  const dvd = get('dvd id').toUpperCase().replace(/[^A-Z0-9]/g, '')
+  const want = String(code).toUpperCase().replace(/[^A-Z0-9]/g, '')
+  if (!dvd || dvd !== want) return null   // 精确校验，防模糊命中同系列其它影片
+  const h1 = norm((html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i) || [, ''])[1])
+  let title = h1.replace(new RegExp('^' + want.split('').join('[\\s-]*') + '\\s+', 'i'), '').trim()
+  /* h1 末尾常附罗马字演员名（如「… Arai Rima」，Cast(s) 里是「Rima Arai 新井リマ」），
+   * 只按本片演员表去除，避免误删标题末尾正常的英文词组 */
+  for (const c of linksOf('cast(s)')) {
+    const ro = (c.match(/^[A-Za-z.'\-\s]+/) || [''])[0].trim()
+    const parts = ro.split(/\s+/)
+    if (parts.length < 2) continue
+    const forms = [ro, parts.slice().reverse().join(' ')].map(x => x.replace(/\s+/g, '\\s+'))
+    title = title.replace(new RegExp('\\s+(?:' + forms.join('|') + ')\\s*$', 'i'), '').trim()
+  }
+  if (!title) return null
+  const mon = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 }
+  const dm = get('release date').match(/(\d{1,2})\s+([a-z]{3})\s+(\d{4})/i)
+  const date = dm && mon[dm[2].toLowerCase()]
+    ? dm[3] + '-' + String(mon[dm[2].toLowerCase()]).padStart(2, '0') + '-' + dm[1].padStart(2, '0') : ''
+  /* Cast(s) 形如「Rima Arai 新井リマ」：取日文名与站内演员页/名册对齐，无日文时保留原名 */
+  const actors = cleanActors(linksOf('cast(s)').map(x => {
+    const ja = x.match(/[\u3040-\u30ff\u4e00-\u9fff][\u3040-\u30ff\u4e00-\u9fff\u30fc\s]*/)
+    return ja ? ja[0].trim() : x
+  }))
+  const genres = linksOf('categories').filter(g => g.length <= 20).slice(0, 12)
+  const og = scMetaTag(html, 'og:image')
+  const dmmCands = scDmmCdnCands(code)
+  const posterCands = dmmCands.poster.concat(['https://images.javtrailers.com/digital/video/' + cid + '/' + cid + 'ps.w360.webp'])
+  const fanartCands = dmmCands.fanart.concat(og ? [og] : [])
+  const samples = []
+  for (const m of html.matchAll(/https?:\/\/pics\.dmm\.co\.jp\/digital\/video\/[a-z0-9]+\/[a-z0-9]+-\d{1,2}\.jpg/gi)) {
+    if (!samples.includes(m[0])) samples.push(m[0])
+  }
+  return {
+    sourceId: 'javtrailers', title, cover: og || dmmCands.fanart[0] || '',
+    plot: scMetaTag(html, 'og:description') || '',
+    actors, studio: get('studio').slice(0, 60), publisher: '', series: '',
+    director: get('director').slice(0, 40), date,
+    runtime: parseInt(get('duration'), 10) || 0, genres,
+    samples: samples.slice(0, 12), posterCands, fanartCands
+  }
+}
+
 /* ---------- 元数据全灭时的 DMM 图床兜底（2026-12-23） ----------
  * DMM 站点详情页在部分出口被地域封锁（302 → not-available-in-your-region），文字源抓不到；
  * 若其它站也没收录（DMM 独占的 mono/dvd 版，如 CJOD-555 / HMN-939 / MDBK-447），
@@ -13069,6 +13141,18 @@ async function scrapeAsync(job) {
      * 不先判这个，历史里就会写成「番号不存在 / 被反爬」—— 用户明明是自己停的，
      * 回头看到这条会以为片子有问题。 */
     scCheckStop(S)
+    /* 其它源全灭时再试一次 JavTrailers 文字兜底（DMM 独占 DVD 版在部分出口被地域封锁，
+     * 而该站 NAS 直连可达且字段齐全）；命中就并入正常字段择优与图片下载链路。 */
+    if (!got && !job.url && !job.sourceId) {
+      try {
+        const jt = await scJavTrailersFallback(job.code, S)
+        if (jt) {
+          results.javtrailers = jt; got = jt
+          scTried.push({ id: 'javtrailers', ok: true })
+          scLog(S, '✓ javtrailers 兜底命中：《' + jt.title + '》')
+        }
+      } catch (e) { scLog(S, 'javtrailers 兜底失败：' + e.message) }
+    }
     if (!got) {
       const dg = scFailDigest(scTried)
       /* 元数据全灭 ≠ 图片也没救：DMM 站点被地域封锁时图床仍能直连，先兜底补封面再报错 */
