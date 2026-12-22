@@ -12911,6 +12911,46 @@ async function scSaveOne(dir, cands, role) {
   return { url: web(role + '.jpg'), w: best.sz.w, h: best.sz.h, bytes, srcUrl: best.u || '' }
 }
 
+/* ---------- 元数据全灭时的 DMM 图床兜底（2026-12-23） ----------
+ * DMM 站点详情页在部分出口被地域封锁（302 → not-available-in-your-region），文字源抓不到；
+ * 若其它站也没收录（DMM 独占的 mono/dvd 版，如 CJOD-555 / HMN-939 / MDBK-447），
+ * scrapeAsync 会在 if (!got) 提前 throw，图片阶段根本没机会跑 —— 可图床 awsimgsrc.dmm.co.jp
+ * 不限地域，实测这几部 ps/pl 都是 300KB~1MB 的原图。
+ * 先用 1KB range 快探 cid（未命中只花一次小请求，不给 90+ 个失败番号增加负担），
+ * 命中才走 scSaveOne 下载落盘，并留一份最小 meta（fields:{}），让失败条目也有封面，
+ * 详情页与补图接口都能读到（任务列表仍按「失败」显示，错误文案注明已补图）。 */
+async function scDmmFailFill(code, dir, S, tried) {
+  const s = MDCNG.splitNumber(code)
+  if (!s.serial_name || !/^\d+$/.test(s.serial_number || '') || /^\d{6}$/.test(s.serial_name)) return null
+  const cid = s.serial_name.toLowerCase().replace(/[^a-z0-9]/g, '') + String(s.serial_number).padStart(5, '0')
+  if (!(await dmmCidHasImg(cid))) return null
+  const cands = scDmmCdnCands(code)
+  const imgs = {}, size = []
+  for (const role of ['poster', 'fanart']) {
+    try {
+      const one = await scSaveOne(dir, role === 'poster' ? cands.poster : cands.fanart, role)
+      imgs[role] = one.url
+      imgs[role + 'Src'] = 'DMM'
+      imgs[role + 'Meta'] = { w: one.w, h: one.h, bytes: one.bytes }
+      size.push(one.w + '×' + one.h)
+    } catch (_) {}
+  }
+  if (!imgs.poster && !imgs.fanart) return null
+  const now = new Date().toISOString()
+  const meta = {
+    code, scraped: false, fetchedAt: now, scrapedAt: now,
+    source: 'DMM 图床兜底补图', title: '', fields: {}, images: imgs, magnets: [],
+    scrapeTried: { tried: tried || [], skipped: [] },
+    scrapeLog: ((S && S.log) || []).slice(-200)
+  }
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 2))
+  mirrorMeta(code); patchDataItem(code)
+  try { HIST_COVER.map.delete(code) } catch (_) {}
+  scLog(S, 'DMM 图床兜底补图：' + size.join(' / ') + '（元数据仍缺，可用「⇣补图」继续完善）')
+  return { ok: true, size: size.join(' / '), imgs }
+}
+
 async function scrapeAsync(job) {
   const t0 = Date.now()
   const S = job._S || SCRAPE
@@ -13029,7 +13069,15 @@ async function scrapeAsync(job) {
      * 不先判这个，历史里就会写成「番号不存在 / 被反爬」—— 用户明明是自己停的，
      * 回头看到这条会以为片子有问题。 */
     scCheckStop(S)
-    if (!got) { const dg = scFailDigest(scTried); throw new Error('「' + job.code + '」没拿到元数据（' + dg.text + '）。' + dg.hint) }
+    if (!got) {
+      const dg = scFailDigest(scTried)
+      /* 元数据全灭 ≠ 图片也没救：DMM 站点被地域封锁时图床仍能直连，先兜底补封面再报错 */
+      try { S.phase = 'DMM 图床兜底补图' } catch (_) {}
+      let filled = null
+      try { filled = await scDmmFailFill(job.code, dir, S, scTried) } catch (e) { scLog(S, 'DMM 图床兜底补图失败：' + e.message) }
+      if (filled && filled.ok) throw new Error('「' + job.code + '」没拿到元数据（' + dg.text + '），但已从 DMM 图床补上封面/主图（' + filled.size + '）')
+      throw new Error('「' + job.code + '」没拿到元数据（' + dg.text + '）。' + dg.hint)
+    }
     S.phase = '合并字段'; S.pct = 60
     const pri = getSourcesData().priorities
     const cat = mdcCategoryOf(job.code)
