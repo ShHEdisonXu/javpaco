@@ -13036,7 +13036,7 @@ async function scJavTrailersFallback(code, S) {
    * 再用 MDCX 自带 zhcdict.json 转简体，作为主标题（中文 > 日文 > 英文）。 */
   /* Nuxt payload 里还藏着 DMM 日文原题、繁体中文简介（即 DMM 作品内容）、
    * 日文片商名与日文导演名；按 cid 定位后在其后窗口内顺序提取。 */
-  let jpTitle = '', zhTitle = '', studioJp = '', directorJp = ''
+  let jpTitle = '', zhTitle = '', studioJp = '', directorJp = '', slugToJp = null
   const nu = html.match(/<script[^>]+id="__NUXT_DATA__"[^>]*>([\s\S]*?)<\/script>/i)
   if (nu) {
     try {
@@ -13059,13 +13059,42 @@ async function scJavTrailersFallback(code, S) {
           zhTitle = win.slice(ji + 1).find(x => /[\u4e00-\u9fff]/.test(x) && !/[\u3040-\u30ff]/.test(x) && x.length >= 8) || ''
         }
         if (pi >= 0) directorJp = raw.slice(pi + 1).find(x => typeof x === 'string' && x !== jpTitle && /[\u3040-\u30ff\u4e00-\u9fff]/.test(x) && x.length >= 2 && x.length <= 20) || ''
+        /* 分类日文名：HTML 信息区「Categories」按 slug 顺序列出全部分类（干净、不含演员），
+         * 再到 payload 里按 slug 精确取对应日文名（如 中出し / 騎乗位 / ギャル / 淫語），
+         * 避免向前盲扫把演员对象的 (slug,name,jpName) 误当成分类。
+         * payload 里每个分类形如 [slug, English, 日文, 繁体中文]（中文可能是对象引用，忽略）。 */
+        const catSlugs = []
+        const cm = html.match(/Categories:<\/span>([\s\S]*?)<\/p>/i)
+        if (cm) for (const s of cm[1].matchAll(/href="\/categories\/([a-z0-9-]+)"/g)) catSlugs.push(s[1])
+        if (catSlugs.length) {
+          const map = {}
+          for (let i = 0; i < arr.length && Object.keys(map).length < catSlugs.length; i++) {
+            const x = arr[i]
+            if (typeof x === 'string' && catSlugs.includes(x) && !(x in map)) {
+              const jp = arr[i + 2]
+              if (typeof jp === 'string' && /[\u3040-\u30ff\u4e00-\u9fff]/.test(jp)) map[x] = jp.trim()
+            }
+          }
+          slugToJp = map
+        }
       }
     } catch (_) {}
   }
   const zhHans = zhTitle ? zhToHans(zhTitle) : ''
-  const title = zhHans || (jpTitle || enTitle)
-  const titleCands = [...new Set([title, jpTitle, zhTitle, enTitle].filter(Boolean))]
-  /* 简介：DMM 繁体中文作品内容转简体为首选；英文 og:description 去掉开头番号留作候选 */
+  /* 标题 vs 简介：JavTrailers 对 DMM 独占片只给一段「作品介绍」机翻中文（zhHans），
+   * 它既是标题也是简介；末尾常拖着机翻演员名（如「…荒井璃茉莉」）。拆成两段：
+   *   - 标题 = 截到最后一个句读标点（。！？…）为止的精简中文，去掉机翻演员名尾巴；
+   *   - 简介 = 完整中文介绍（保留故事全貌，不再与标题逐字相同）。 */
+  let zhTitleClean = ''
+  if (zhHans) {
+    /* 取首句（第一个句读标点）作短标题；首句太短(<10字)或就是全文则不截断，
+     * 避免只靠最后一个标点切出「几乎等于全文」的伪拆分。 */
+    const m = zhHans.match(/[。！？!?…]/)
+    if (m && m.index + 1 >= 10 && m.index + 1 < zhHans.length - 2) zhTitleClean = zhHans.slice(0, m.index + 1).trim()
+  }
+  const title = zhTitleClean || zhHans || (jpTitle || enTitle)
+  const titleCands = [...new Set([title, zhHans, jpTitle, zhTitle, enTitle].filter(Boolean))]
+  /* 简介：完整中文介绍为首选；英文 og:description 去掉开头番号留作候选 */
   const enPlot = norm(scMetaTag(html, 'og:description') || '').replace(new RegExp('^' + want.split('').join('[\\s-]*') + '\\s+', 'i'), '').trim()
   const plot = zhHans || enPlot
   const plotCands = [...new Set([plot, jpTitle, enPlot].filter(Boolean))]
@@ -13078,16 +13107,27 @@ async function scJavTrailersFallback(code, S) {
     const ja = x.match(/[\u3040-\u30ff\u4e00-\u9fff][\u3040-\u30ff\u4e00-\u9fff\u30fc\s]*/)
     return ja ? ja[0].trim() : x
   }))
-  /* 分类：JavTrailers 全站英文，按 slug 映射成中文；英文原词保留到候选池 */
+  /* 分类：HTML 信息区「Categories」按 slug 顺序列出全部分类，逐项取中文名：
+   *   ① payload 里 slug 对应的日文名 → MDCX 译名表（mapping_info.xml）归一成标准中文标签
+   *      （中出し→中出、騎乗位→骑乘位、ギャル→辣妹、淫語→淫语、フェラ→口交…）；
+   *   ② 日文名 miss 译名表时按 slug 回退 JT_GENRE_ZH 表；
+   *   ③ 再回退英文原文。英文原词保留到候选池，供详情页切换。 */
   const catHtml = (pairs['categories'] && pairs['categories'].html) || ''
   const seenGenre = new Set()
   const genres = [], genresEn = []
+  const pushG = g => { if (g && !seenGenre.has(g)) { seenGenre.add(g); genres.push(g) } }
   for (const cm of catHtml.matchAll(/<a\b[^>]*href="\/categories\/([a-z0-9-]+)"[^>]*>([\s\S]*?)<\/a>/gi)) {
     const slug = cm[1].toLowerCase(), name = norm(cm[2])
     if (!name || name.length > 20 || seenGenre.has(slug)) continue
     seenGenre.add(slug)
     genresEn.push(name)
-    genres.push(JT_GENRE_ZH[slug] || name)
+    const jp = (slugToJp && slugToJp[slug]) || ''
+    if (jp) {
+      const zh = mdcxLocalize(jp, 'info')
+      pushG(zh && zh !== jp ? zh : (JT_GENRE_ZH[slug] || jp))
+    } else {
+      pushG(JT_GENRE_ZH[slug] || name)
+    }
     if (genres.length >= 12) break
   }
   const og = scMetaTag(html, 'og:image')
@@ -19637,6 +19677,10 @@ function localSourceForCode(code) {
       m.scrapedAt = new Date().toISOString()
       try { writeMovieCacheFile(code, m) } catch (e) { return json(res, { ok: false, error: '写入失败：' + e.message }) }
       mirrorMeta(code); patchDataItem(code)
+      /* 虚拟条目（库里没有视频文件）不在 DATA.items 里，patchDataItem 不会失效缓存；
+       * 无条件递增 DATA_REV 并清虚拟条目缓存，保证 /data.json 立即反映手动编辑结果。 */
+      DATA_REV++
+      try { virtCacheDrop() } catch (_) {}
       return json(res, { ok: true, code, changed })
     }
     const hasCand = body.candValue !== undefined && body.candValue !== null
