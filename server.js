@@ -12310,6 +12310,8 @@ function addFieldCands(m, src, r) {
   }
   for (const t of (r.titleCands || [])) put('title', t)   // 多语言标题候选（中文 / 日文 / 英文）
   for (const f of SC_TEXT_FIELDS) put(f, f === 'release' ? (r.date || r.release || '') : r[f])
+  /* 多语言简介 / 标签 / 片商 / 导演候选（中文优先，英文原值可点选切换） */
+  for (const f of ['plot', 'studio', 'director', 'genres']) for (const v of (r[f + 'Cands'] || [])) put(f, v)
   put('year', String(r.date || r.release || '').slice(0, 4))
   put('actors', r.actors || [])
   put('genres', r.genres || [])
@@ -12926,6 +12928,67 @@ async function scSaveOne(dir, cands, role) {
   return { url: web(role + '.jpg'), w: best.sz.w, h: best.sz.h, bytes, srcUrl: best.u || '' }
 }
 
+/* JavTrailers 全站分类 slug → 中文（按 DMM/MDCX 常用译法，避免机翻把 Creampie 翻成「奶油派」） */
+const JT_GENRE_ZH = {
+  'big-tits': '巨乳', 'cosplay': 'Cosplay', 'lesbian': '蕾丝', 'blowjob': '口交', 'debut': '出道',
+  'hi-def': '高清', 'bath': '浴室', 'exclusive-distribution': '独家配信',
+  'over-4-hours': '4 小时以上', 'compilation': '合集',
+  'anal-play': '肛交', 'threesome-foursome': '3P/4P', 'amateur': '素人', 'mature-woman': '熟女',
+  'masturbation': '自慰', 'shaved-pussy': '剃毛', 'female-teacher': '女教师', 'massage': '按摩',
+  'gang-bang': '轮奸', 'titty-fuck': '乳交', 'vr-exclusive': 'VR 专属', 'bondage': '绑缚',
+  'bunny-girl': '兔女郎', 'chinese-dress': '旗袍', 'cross-dresser': '伪娘', 'gym-clothes': '运动服',
+  'kimono': '和服', 'knee-high-socks': '及膝袜', 'leotards': '连体衣', 'lingerie': '内衣',
+  'loose-socks': '堆堆袜', 'miniskirt': '迷你裙', 'miniskirt-police': '迷你裙女警', 'naked-apron': '裸体围裙',
+  'pantyhose': '连裤袜', 'sailor-uniform': '水手服', 'school-swimsuits': '学校泳装', 'school-uniform': '学生制服',
+  'swimsuits': '泳装', 'tight-dress': '紧身裙', 'uniform': '制服',
+  'action': '动作', 'action-fighting': '动作格斗', 'anime': '动画', 'ass-lover': '臀控', 'bdsm': 'BDSM',
+  'big-tits-lover': '巨乳控', 'bl': 'BL', 'car-sex': '车震', 'cheating-wife': '出轨人妻', 'classics': '经典',
+  'comedy': '喜剧', 'couple': '情侣', 'cowgirl': '骑乘位', 'dance': '舞蹈', 'daydream': '幻想',
+  'documentary': '纪实', 'drama': '剧情', 'drunk-girl': '醉女', 'fan-appreciation-home-visit': '粉丝感谢/家访',
+  'fantasy': '奇幻', 'featured-actress': '主演女优', 'foot-fetish': '足控', 'foreign-imports': '海外引进',
+  'g-spot': 'G 点', 'gay': '同志', 'genital-close-up': '局部特写', 'groping': '痴汉', 'horny': '淫荡',
+  'horror': '恐怖', 'hot-spring': '温泉', 'massage-parlor': '按摩店', 'muscular': '肌肉',
+  'non-nude-erotica': '着装情色', 'nymphomaniac': '色情狂', 'orgy': '群交', 'original-collaboration': '原创合作',
+  'other-fetishes': '其他癖好', 'outdoor': '户外', 'panty-shot': '内衣走光', 'picking-up-girls': '搭讪',
+  'pranks': '恶作剧', 'relatives': '亲戚', 'reluctant': '不情愿', 'reverse-pick-up': '反向搭讪',
+  'scat': '重口味', 'sci-fi': '科幻', 'sexy': '性感', 'shemale': '人妖', 'shotacon': '正太',
+  'sister': '姐妹', 'special-effects': '特效', 'sports': '运动', 'training': '调教', 'variety': '综艺',
+  'vomit': '呕吐', 'voyeur': '偷窥', 'sex-change-female-transformation': '变性/女装', 'straight-to-video': '直发录像',
+  '69': '69', 'anal-sex': '肛交', 'big-vibrator': '大按摩棒', 'breast-milk': '母乳', 'bukkake': '群射',
+  'confinement': '监禁', 'creampie': '中出', 'cum-swallowing': '吞精', 'cunnilingus': '舔阴',
+  'deep-throat': '深喉', 'dirty-talk': '淫语', 'domination': '支配', 'egg-vibrator': '跳蛋',
+  'enema': '灌肠', 'face-sitting': '颜面骑乘', 'facial': '颜射', 'fingering': '指交', 'fisting': '拳交',
+  'footjob': '足交', 'golden-shower': '黄金浴', 'gyno-exam': '妇科检查', 'handjob': '手交',
+  'hard-sex': '激烈性爱', 'harlem': '后宫', 'huge-dick-large-dick': '巨根', 'humiliation': '羞辱',
+  'hypnotism': '催眠', 'kiss-kiss': '接吻', 'lesbian-kissing': '蕾丝接吻', 'lotion': '润滑液',
+  'love': '恋爱', 'masochist-man': '受虐男', 'object-insertion': '异物插入', 'pooping': '排泄',
+  'pov': '第一人称', 'premature-ejaculation': '早射', 'quickie': '速战', 'ropes-ties': '绳缚',
+  'sadism': '施虐', 'sex-toys': '情趣玩具', 'shame': '羞耻', 'shokushu': '触手', 'squirting': '潮吹',
+  'substance-use': '药物', 'sweating': '出汗', 'tickling': '挠痒', 'time-warp': '时间停止',
+  'urination': '排尿', 'vibrator': '按摩棒', 'set-items': '套装道具', 'dildo': '假阳具',
+  'adultery': '不伦', 'beautiful-girl': '美少女', 'black-man': '黑人', 'bus-tour-guide': '巴士导游',
+  'campaign-girl': '宣传模特', 'cherry-boy': '处男', 'childhood-friend': '青梅竹马',
+  'club-hostess-sex-worker': '夜店女郎', 'college-girl': '女大学生', 'doll': '人偶',
+  'female-anchor': '女主播', 'female-doctor': '女医生', 'female-ninja': '女忍者', 'female-soldier': '女兵',
+  'gal': '辣妹', 'hostess': '女公关', 'housewife': '主妇', 'instructor': '讲师', 'lookalike': '神似',
+  'magical-girl': '魔法少女', 'maid': '女仆', 'married-woman': '人妻', 'martial-arts': '武术',
+  'milf': '熟女', 'model': '模特', 'nurse': '护士', 'office-lady': 'OL', 'older-sister': '姐姐',
+  'pregnant': '怀孕', 'priestess': '巫女', 'princess': '公主', 'princess-mademoiselle': '公主/千金',
+  'private-tutor': '家庭教师', 'race-queen': '赛车女郎', 'school': '学校', 'schoolgirl': '女学生',
+  'secretary': '秘书', 'slut': '荡妇', 'stepmom': '继母', 'stewardess': '空姐', 'super-heroine': '女英雄',
+  'various-worker': '各种职业', 'virgin': '处女', 'waitress': '女服务生', 'widow': '寡妇', 'young-wife': '年轻妻子',
+  'anime-character': '动漫角色', 'beautiful-legs': '美腿', 'black-hair': '黑发', 'blonde': '金发',
+  'body-pierce': '穿孔', 'brown-hair': '棕发', 'curly-hair': '卷发', 'dark-skin': '黑皮',
+  'foreigners': '外国人', 'light-skin': '白皮', 'long-hair': '长发', 'medium-hair': '中发',
+  'neat-and-clean': '清爽', 'short-hair': '短发', 'small-waist': '细腰', 'tattoo': '纹身',
+  'cute-goth': '哥特萝莉', 'romantic-comedy': '爱情喜剧', 'asian-actress': '亚洲女优',
+  'beautiful-tits': '美乳', 'big-asses': '巨臀', 'bitch': '贱女', 'cat-cosplay': '猫娘',
+  'caucasian-actress': '白人女优', 'chubby': '丰满', 'female-detective': '女侦探', 'glasses': '眼镜',
+  'hermaphrodite': '双性', 'huge-tits': '超巨乳', 'idol-celebrity': '偶像/名人', 'petite': '娇小',
+  'slender': '纤细', 'small-tits': '贫乳', 'suntan': '晒黑', 'tall-girl': '高挑', 'tsundere': '傲娇',
+  'youthful': '青春'
+}
+
 /* ---------- 元数据全灭时的 JavTrailers 文字兜底（2026-12-23） ----------
  * DMM 独占的 mono/dvd 版（如 CJOD-555 / HMN-939 / MDBK-447）详情页在 NAS 出口被 FANZA
  * 地域封锁（302 → not-available-in-your-region），其余 12 个源又没收录；javtrailers.com
@@ -12949,7 +13012,7 @@ async function scJavTrailersFallback(code, S) {
     const k = norm(m[1]).toLowerCase()
     const links = [...m[2].matchAll(/<a\b[^>]*>([\s\S]*?)<\/a>/gi)].map(x => norm(x[1])).filter(Boolean)
     const val = links.length ? links.join('、') : norm(m[2])
-    if (k && val) pairs[k] = { val, links }
+    if (k && val) pairs[k] = { val, links, html: m[2] }
   }
   const get = k => (pairs[k] && pairs[k].val) || ''
   const linksOf = k => (pairs[k] && pairs[k].links) || []
@@ -12971,24 +13034,41 @@ async function scJavTrailersFallback(code, S) {
   /* 页面 <h1> 只有英文机翻，Nuxt 序列化数据里还藏着 DMM 日文原题与繁体中文标题。
    * 定位本片 cid 在数组中的下标，在其后窗口内取「长日文串 + 紧随其后的纯中文串」，
    * 再用 MDCX 自带 zhcdict.json 转简体，作为主标题（中文 > 日文 > 英文）。 */
-  let jpTitle = '', zhTitle = ''
+  /* Nuxt payload 里还藏着 DMM 日文原题、繁体中文简介（即 DMM 作品内容）、
+   * 日文片商名与日文导演名；按 cid 定位后在其后窗口内顺序提取。 */
+  let jpTitle = '', zhTitle = '', studioJp = '', directorJp = ''
   const nu = html.match(/<script[^>]+id="__NUXT_DATA__"[^>]*>([\s\S]*?)<\/script>/i)
   if (nu) {
     try {
       const arr = JSON.parse(nu[1])
       const ci = arr.indexOf(cid)
       if (ci >= 0) {
-        const win = arr.slice(ci, ci + 30).filter(x => typeof x === 'string')
+        const raw = arr.slice(ci, ci + 24)
+        const win = raw.filter(x => typeof x === 'string')
+        const pi = raw.findIndex(x => typeof x === 'string' && /^https?:\/\/pics\.dmm\.co\.jp\//.test(x))
+        /* cid 后第 3 项是片商对象 {_id,slug,name,link,jpName}，数字为数组下标引用，
+         * 只取展开后的 jpName（避免盲扫误抓单字「美」等残缺字段） */
+        const maker = arr[ci + 2]
+        if (maker && typeof maker === 'object') {
+          const jp = arr[maker.jpName]
+          if (typeof jp === 'string' && jp.trim().length >= 2 && /[\u4e00-\u9fff\u3040-\u30ff]/.test(jp)) studioJp = jp.trim()
+        }
         const ji = win.findIndex(x => /[\u3040-\u30ff]/.test(x) && x.length >= 8)
         if (ji >= 0) {
           jpTitle = win[ji]
           zhTitle = win.slice(ji + 1).find(x => /[\u4e00-\u9fff]/.test(x) && !/[\u3040-\u30ff]/.test(x) && x.length >= 8) || ''
         }
+        if (pi >= 0) directorJp = raw.slice(pi + 1).find(x => typeof x === 'string' && x !== jpTitle && /[\u3040-\u30ff\u4e00-\u9fff]/.test(x) && x.length >= 2 && x.length <= 20) || ''
       }
     } catch (_) {}
   }
-  const title = zhTitle ? zhToHans(zhTitle) : (jpTitle || enTitle)
+  const zhHans = zhTitle ? zhToHans(zhTitle) : ''
+  const title = zhHans || (jpTitle || enTitle)
   const titleCands = [...new Set([title, jpTitle, zhTitle, enTitle].filter(Boolean))]
+  /* 简介：DMM 繁体中文作品内容转简体为首选；英文 og:description 去掉开头番号留作候选 */
+  const enPlot = norm(scMetaTag(html, 'og:description') || '').replace(new RegExp('^' + want.split('').join('[\\s-]*') + '\\s+', 'i'), '').trim()
+  const plot = zhHans || enPlot
+  const plotCands = [...new Set([plot, jpTitle, enPlot].filter(Boolean))]
   const mon = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 }
   const dm = get('release date').match(/(\d{1,2})\s+([a-z]{3})\s+(\d{4})/i)
   const date = dm && mon[dm[2].toLowerCase()]
@@ -12998,7 +13078,18 @@ async function scJavTrailersFallback(code, S) {
     const ja = x.match(/[\u3040-\u30ff\u4e00-\u9fff][\u3040-\u30ff\u4e00-\u9fff\u30fc\s]*/)
     return ja ? ja[0].trim() : x
   }))
-  const genres = linksOf('categories').filter(g => g.length <= 20).slice(0, 12)
+  /* 分类：JavTrailers 全站英文，按 slug 映射成中文；英文原词保留到候选池 */
+  const catHtml = (pairs['categories'] && pairs['categories'].html) || ''
+  const seenGenre = new Set()
+  const genres = [], genresEn = []
+  for (const cm of catHtml.matchAll(/<a\b[^>]*href="\/categories\/([a-z0-9-]+)"[^>]*>([\s\S]*?)<\/a>/gi)) {
+    const slug = cm[1].toLowerCase(), name = norm(cm[2])
+    if (!name || name.length > 20 || seenGenre.has(slug)) continue
+    seenGenre.add(slug)
+    genresEn.push(name)
+    genres.push(JT_GENRE_ZH[slug] || name)
+    if (genres.length >= 12) break
+  }
   const og = scMetaTag(html, 'og:image')
   const dmmCands = scDmmCdnCands(code)
   const posterCands = dmmCands.poster.concat(['https://images.javtrailers.com/digital/video/' + cid + '/' + cid + 'ps.w360.webp'])
@@ -13007,12 +13098,16 @@ async function scJavTrailersFallback(code, S) {
   for (const m of html.matchAll(/https?:\/\/pics\.dmm\.co\.jp\/digital\/video\/[a-z0-9]+\/[a-z0-9]+-\d{1,2}\.jpg/gi)) {
     if (!samples.includes(m[0])) samples.push(m[0])
   }
+  const studioEn = get('studio').slice(0, 60), directorEn = get('director').slice(0, 40)
   return {
     sourceId: 'javtrailers', title, titleCands, cover: og || dmmCands.fanart[0] || '',
-    plot: scMetaTag(html, 'og:description') || '',
-    actors, studio: get('studio').slice(0, 60), publisher: '', series: '',
-    director: get('director').slice(0, 40), date,
+    plot, plotCands,
+    actors, studio: studioJp || studioEn, publisher: '', series: '',
+    director: directorJp || directorEn, date,
     runtime: parseInt(get('duration'), 10) || 0, genres,
+    genreCands: genresEn.length ? genresEn : undefined,
+    studioCands: studioJp && studioEn && studioJp !== studioEn ? [studioEn] : undefined,
+    directorCands: directorJp && directorEn && directorJp !== directorEn ? [directorEn] : undefined,
     samples: samples.slice(0, 12), posterCands, fanartCands
   }
 }
@@ -18693,11 +18788,30 @@ async function handleActorApi(req, res, p) {
     if (code) code = (parseName(code + '.mp4').code || code)
     if (!code) return json(res, { ok: false, error: url ? ('这个网址里认不出番号，请直接填番号（形如 STARS-238）') : '无法识别番号' })
     const b = bare(code)
-    /* 抹掉旧数据 + 旧历史记录（成功/失败都清），让面板立刻反映「正在重刮」 */
+    /* 抹掉旧数据 + 旧历史记录（成功/失败都清），让面板立刻反映「正在重刮」；
+     * 但保留已落盘的高清 poster/fanart：scSaveImages 会把本地成品图当基线择优，
+     * 万一重刮时 DMM 图床临时超时、只剩站点缩略图，就不会把 1032×1468 冲成 360×512。 */
     try {
       const root = path.join(cacheDir(), 'movies')
       const d = offlineCodeDir(code, null)
-      if (d && d.startsWith(root + path.sep) && fs.existsSync(d)) fs.rmSync(d, { recursive: true, force: true })
+      if (d && d.startsWith(root + path.sep) && fs.existsSync(d)) {
+        const imgDir = path.join(d, 'images')
+        const keep = {}
+        for (const f of ['poster.jpg', 'fanart.jpg']) {
+          const fp = path.join(imgDir, f)
+          if (!fs.existsSync(fp)) continue
+          const bak = path.join(root, '.redo-keep-' + process.pid + '-' + Date.now() + '-' + f)
+          try { fs.copyFileSync(fp, bak); keep[f] = { from: bak, to: fp } } catch (_) {}
+        }
+        fs.rmSync(d, { recursive: true, force: true })
+        if (Object.keys(keep).length) {
+          fs.mkdirSync(imgDir, { recursive: true })
+          for (const f of Object.keys(keep)) {
+            try { fs.copyFileSync(keep[f].from, keep[f].to) } catch (_) {}
+            try { fs.unlinkSync(keep[f].from) } catch (_) {}
+          }
+        }
+      }
     } catch (_) {}
     try { virtCacheDrop() } catch (_) {}
     const _before = SCRAPE_HIST.list.length
