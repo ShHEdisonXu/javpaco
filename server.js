@@ -106,6 +106,18 @@ const APP_VERSION = String(process.env.JP_APP_VERSION || '0.5.5').replace(/^v/i,
  * 数据文件放在 UI_ROOT/mdcx-data/ 下，随容器分发，不写用户缓存目录。 */
 const MDCX_DATA_DIR = path.join(UI_ROOT, 'mdcx-data')
 let MDCX_TITLE_MAP = null   // norm(番号) → 中文标题
+let ZH_HANS_CHAR = null     // 繁→简单字表（来自 MDCX 自带 zhcdict.json）
+function zhToHans(s) {
+  if (!s || !/[\u3400-\u9fff]/.test(s)) return String(s || '')
+  if (!ZH_HANS_CHAR) {
+    try {
+      const d = JSON.parse(fs.readFileSync(path.join(MDCX_DATA_DIR, 'zhcdict.json'), 'utf8'))
+      ZH_HANS_CHAR = {}
+      for (const [k, v] of Object.entries(d.zh2Hans || {})) if (k.length === 1 && v && v.length === 1) ZH_HANS_CHAR[k] = v
+    } catch (e) { ZH_HANS_CHAR = {} }
+  }
+  return String(s).replace(/[\u3400-\u9fff]/g, c => ZH_HANS_CHAR[c] || c)
+}
 function mdcxTitleMap() {
   if (MDCX_TITLE_MAP) return MDCX_TITLE_MAP
   MDCX_TITLE_MAP = {}
@@ -12296,6 +12308,7 @@ function addFieldCands(m, src, r) {
     arr.push({ src, v, t })
     if (arr.length > 40) arr.splice(0, arr.length - 40)   // 防止无限膨胀
   }
+  for (const t of (r.titleCands || [])) put('title', t)   // 多语言标题候选（中文 / 日文 / 英文）
   for (const f of SC_TEXT_FIELDS) put(f, f === 'release' ? (r.date || r.release || '') : r[f])
   put('year', String(r.date || r.release || '').slice(0, 4))
   put('actors', r.actors || [])
@@ -12944,7 +12957,7 @@ async function scJavTrailersFallback(code, S) {
   const want = String(code).toUpperCase().replace(/[^A-Z0-9]/g, '')
   if (!dvd || dvd !== want) return null   // 精确校验，防模糊命中同系列其它影片
   const h1 = norm((html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i) || [, ''])[1])
-  let title = h1.replace(new RegExp('^' + want.split('').join('[\\s-]*') + '\\s+', 'i'), '').trim()
+  let enTitle = h1.replace(new RegExp('^' + want.split('').join('[\\s-]*') + '\\s+', 'i'), '').trim()
   /* h1 末尾常附罗马字演员名（如「… Arai Rima」，Cast(s) 里是「Rima Arai 新井リマ」），
    * 只按本片演员表去除，避免误删标题末尾正常的英文词组 */
   for (const c of linksOf('cast(s)')) {
@@ -12952,9 +12965,30 @@ async function scJavTrailersFallback(code, S) {
     const parts = ro.split(/\s+/)
     if (parts.length < 2) continue
     const forms = [ro, parts.slice().reverse().join(' ')].map(x => x.replace(/\s+/g, '\\s+'))
-    title = title.replace(new RegExp('\\s+(?:' + forms.join('|') + ')\\s*$', 'i'), '').trim()
+    enTitle = enTitle.replace(new RegExp('\\s+(?:' + forms.join('|') + ')\\s*$', 'i'), '').trim()
   }
-  if (!title) return null
+  if (!enTitle) return null
+  /* 页面 <h1> 只有英文机翻，Nuxt 序列化数据里还藏着 DMM 日文原题与繁体中文标题。
+   * 定位本片 cid 在数组中的下标，在其后窗口内取「长日文串 + 紧随其后的纯中文串」，
+   * 再用 MDCX 自带 zhcdict.json 转简体，作为主标题（中文 > 日文 > 英文）。 */
+  let jpTitle = '', zhTitle = ''
+  const nu = html.match(/<script[^>]+id="__NUXT_DATA__"[^>]*>([\s\S]*?)<\/script>/i)
+  if (nu) {
+    try {
+      const arr = JSON.parse(nu[1])
+      const ci = arr.indexOf(cid)
+      if (ci >= 0) {
+        const win = arr.slice(ci, ci + 30).filter(x => typeof x === 'string')
+        const ji = win.findIndex(x => /[\u3040-\u30ff]/.test(x) && x.length >= 8)
+        if (ji >= 0) {
+          jpTitle = win[ji]
+          zhTitle = win.slice(ji + 1).find(x => /[\u4e00-\u9fff]/.test(x) && !/[\u3040-\u30ff]/.test(x) && x.length >= 8) || ''
+        }
+      }
+    } catch (_) {}
+  }
+  const title = zhTitle ? zhToHans(zhTitle) : (jpTitle || enTitle)
+  const titleCands = [...new Set([title, jpTitle, zhTitle, enTitle].filter(Boolean))]
   const mon = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 }
   const dm = get('release date').match(/(\d{1,2})\s+([a-z]{3})\s+(\d{4})/i)
   const date = dm && mon[dm[2].toLowerCase()]
@@ -12974,7 +13008,7 @@ async function scJavTrailersFallback(code, S) {
     if (!samples.includes(m[0])) samples.push(m[0])
   }
   return {
-    sourceId: 'javtrailers', title, cover: og || dmmCands.fanart[0] || '',
+    sourceId: 'javtrailers', title, titleCands, cover: og || dmmCands.fanart[0] || '',
     plot: scMetaTag(html, 'og:description') || '',
     actors, studio: get('studio').slice(0, 60), publisher: '', series: '',
     director: get('director').slice(0, 40), date,
